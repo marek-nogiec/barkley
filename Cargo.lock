@@ -58,6 +58,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "barkley-restart"
+version = "0.1.0"
+dependencies = [
+ "barkley-plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "barkley-units"
 version = "0.1.0"
 dependencies = [

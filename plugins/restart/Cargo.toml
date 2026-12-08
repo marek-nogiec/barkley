@@ -1,0 +1,13 @@
+[package]
+name = "barkley-restart"
+description = "Barkley plugin: restart Bluetooth, audio, Wi-Fi or the network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+barkley-plugin.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

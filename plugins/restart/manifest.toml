@@ -1,0 +1,5 @@
+name = "Restart"
+# `restart bt`, `restart audio`, `restart wifi`, `restart network`. `restart` alone lists all four.
+keyword = "restart"
+run = "./barkley-restart"
+timeout_ms = 500
