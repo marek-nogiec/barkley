@@ -47,8 +47,17 @@ pub struct Ivars {
     command_held: Cell<bool>,
     /// Set while the input belongs to a plugin (after an `Action::Enter`).
     scope: RefCell<Option<Scope>>,
+    /// Set while the input is pinned to a plugin; a scope is always inside a pin.
+    pin: RefCell<Option<Pin>>,
     /// Bumped on every request; answers and refreshes for older tokens are dropped.
     token: Arc<AtomicU64>,
+}
+
+/// The keyword the input is pinned to (shown as a pill): text goes to its
+/// plugin without the prefix until ⌫ on an empty input removes it.
+struct Pin {
+    keyword: String,
+    label: String,
 }
 
 /// Whose input it is: plugin id and the scope it chose.
@@ -210,6 +219,7 @@ impl Controller {
             selected: Cell::new(None),
             command_held: Cell::new(false),
             scope: RefCell::new(None),
+            pin: RefCell::new(None),
             token: Arc::new(AtomicU64::new(0)),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -239,7 +249,9 @@ impl Controller {
         *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
         *self.ivars().problems.borrow_mut() = problems;
         self.ivars().scope.borrow_mut().take();
-        if self.ivars().ui.get().is_some() {
+        self.ivars().pin.borrow_mut().take();
+        if let Some(ui) = self.ivars().ui.get() {
+            ui.set_pill(None);
             self.query_changed();
         }
     }
@@ -260,8 +272,22 @@ impl Controller {
             }
         } else if cmd == sel!(cancelOperation:) {
             self.hide();
-        } else if cmd == sel!(deleteBackward:) && scoped && self.ui().field.stringValue().length() == 0 {
-            self.leave_scope(true);
+        } else if cmd == sel!(insertTab:) {
+            // `cl` + Tab pins like `cl ` does.
+            let text = self.ui().field.stringValue().to_string();
+            if self.ivars().pin.borrow().is_some() || !self.try_pin(&format!("{} ", text.trim())) {
+                return false;
+            }
+        } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
+            // ⌫ on an empty input steps out: scope → plugin list → no pin.
+            if scoped {
+                self.leave_scope();
+            } else if self.ivars().pin.borrow().is_some() {
+                self.set_pin(None);
+                self.query_changed();
+            } else {
+                return false;
+            }
         } else {
             return false;
         }
@@ -279,6 +305,11 @@ impl Controller {
     fn enter(&self, plugin: String, scope: String, submit: Option<String>) {
         let ui = self.ui();
         ui.field.setStringValue(&NSString::from_str(""));
+        if self.ivars().pin.borrow().is_none()
+            && let Some(p) = self.ivars().dispatcher.borrow().plugin(&plugin)
+        {
+            self.set_pin(Some(Pin { keyword: p.keyword().unwrap_or("").to_string(), label: p.name().to_string() }));
+        }
         *self.ivars().scope.borrow_mut() = Some(Scope { plugin: plugin.clone(), id: scope.clone() });
         let (event, text) = match submit {
             Some(text) => (Event::Submit, text),
@@ -326,15 +357,35 @@ impl Controller {
         }
     }
 
-    /// Back to search. With `to_list`, type the plugin's bare keyword, so
-    /// its list (e.g. of conversations) is one Enter away.
-    fn leave_scope(&self, to_list: bool) {
-        let Some(scope) = self.ivars().scope.borrow_mut().take() else { return };
-        let keyword =
-            self.ivars().dispatcher.borrow().plugin(&scope.plugin).and_then(|p| p.keyword().map(String::from));
-        let text = keyword.filter(|_| to_list).unwrap_or_default();
-        self.ui().field.setStringValue(&NSString::from_str(&text));
+    /// Out of the scope, back to the pinned plugin's list (or to plain search
+    /// if the plugin has no keyword to pin).
+    fn leave_scope(&self) {
+        if self.ivars().scope.borrow_mut().take().is_none() {
+            return;
+        }
+        if self.ivars().pin.borrow().as_ref().is_some_and(|p| p.keyword.is_empty()) {
+            self.set_pin(None);
+        }
+        self.ui().field.setStringValue(&NSString::from_str(""));
         self.query_changed();
+    }
+
+    fn set_pin(&self, pin: Option<Pin>) {
+        self.ui().set_pill(pin.as_ref().map(|p| p.label.as_str()));
+        *self.ivars().pin.borrow_mut() = pin;
+    }
+
+    /// If `text` starts with a plugin keyword and a space, pin it and keep the rest.
+    fn try_pin(&self, text: &str) -> bool {
+        let q = barkley_core::Query::parse(text);
+        let Some(keyword) = q.keyword else { return false };
+        let Some(label) = self.ivars().dispatcher.borrow().by_keyword(&keyword).map(|p| p.name().to_string()) else {
+            return false;
+        };
+        let rest = text.trim_start()[keyword.len()..].trim_start().to_string();
+        self.set_pin(Some(Pin { keyword, label }));
+        self.ui().field.setStringValue(&NSString::from_str(&rest));
+        true
     }
 
     fn cell_for_row(&self, table: &NSTableView, row: usize) -> Option<Retained<NSView>> {
@@ -396,7 +447,7 @@ impl Controller {
             return; // Not finished launching yet.
         }
         // A scope's plugin keeps working while hidden; reopening shows its list.
-        self.leave_scope(true);
+        self.leave_scope();
         let ui = self.ui();
         let started = Instant::now();
         self.ivars().shown.set(true);
@@ -434,6 +485,13 @@ impl Controller {
         let text = self.ui().field.stringValue().to_string();
         if let Some((plugin, scope)) = self.scope_ids() {
             return self.request(Source::Scoped { plugin, scope, event: Event::Query, text });
+        }
+        if self.ivars().pin.borrow().is_none() && self.try_pin(&text) {
+            return self.query_changed();
+        }
+        let pinned = self.ivars().pin.borrow().as_ref().map(|p| p.keyword.clone());
+        if let Some(keyword) = pinned.filter(|k| !k.is_empty()) {
+            return self.request(Source::Search(format!("{keyword} {text}")));
         }
         if text.trim().is_empty() {
             self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
@@ -503,6 +561,7 @@ impl Controller {
     /// A background action failed: reopen the panel with the reason.
     pub fn action_failed(&self, what: &str, detail: &str) {
         self.ivars().scope.borrow_mut().take();
+        self.set_pin(None);
         if !self.ivars().shown.get() {
             self.show();
         }
@@ -557,6 +616,8 @@ impl Controller {
                     f.size.width,
                     f.size.height
                 );
+                let pill = c.ivars().pin.borrow().as_ref().map(|p| p.label.clone());
+                eprintln!("smoke: pill={pill:?} field={:?}", ui.field.stringValue().to_string());
                 for it in c.ivars().items.borrow().iter() {
                     eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.icon, it.action);
                 }
@@ -633,7 +694,12 @@ impl Controller {
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
                 let ui = c.ui();
-                eprintln!("smoke: reopened, field={:?} scope={:?}", ui.field.stringValue().to_string(), c.scope_ids());
+                let pill = c.ivars().pin.borrow().as_ref().map(|p| p.label.clone());
+                eprintln!(
+                    "smoke: reopened, pill={pill:?} field={:?} scope={:?}",
+                    ui.field.stringValue().to_string(),
+                    c.scope_ids()
+                );
                 for it in c.ivars().items.borrow().iter() {
                     eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.tag, it.action);
                 }

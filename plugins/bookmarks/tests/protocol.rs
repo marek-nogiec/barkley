@@ -34,5 +34,5 @@ fn opens_alias_via_protocol() {
 fn creates_missing_file_from_template() {
     let file = temp_file("create");
     assert!(run(&file, "kl").items.is_empty());
-    assert!(std::fs::read_to_string(&file).unwrap().contains("g <alias>"));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("b <alias>"));
 }

@@ -30,7 +30,9 @@ fn main() {
     let next_id = std::cell::Cell::new(1u64);
     barkley_plugin::run_view(|req| {
         let mut convs = lock(&convs);
-        let Some(scope) = req.scope.as_deref() else { return View::list(list(&convs, &req.query)) };
+        let Some(scope) = req.scope.as_deref() else {
+            return View::list(list(&convs, &req.query)).placeholder("Ask Claude…");
+        };
         let text = req.query.trim();
         let submit = req.event == Event::Submit && !text.is_empty();
         if scope == NEW {
@@ -56,18 +58,18 @@ fn main() {
     });
 }
 
-/// `cl` alone: the conversations, newest first. `cl <text>`: a row that starts one.
+/// `cl` alone: the conversations, newest first. `cl <text>`: a row that asks
+/// it, then the conversations containing it (case-insensitive).
 fn list(convs: &[Arc<Conv>], query: &str) -> Vec<Item> {
     let query = query.trim();
-    if !query.is_empty() {
-        return vec![
-            Item::new(query).subtitle("Ask Claude").symbol("sparkle").verb("Ask").enter_and_submit(NEW, query),
-        ];
+    if query.is_empty() && convs.is_empty() {
+        return vec![Item::new("Ask Claude").subtitle("Type your question").symbol("sparkle")];
     }
-    if convs.is_empty() {
-        return vec![Item::new("Ask Claude").subtitle("Type cl and your question").symbol("sparkle")];
-    }
-    convs.iter().rev().map(|c| c.row()).collect()
+    let ask = (!query.is_empty())
+        .then(|| Item::new(query).subtitle("Ask Claude").symbol("sparkle").verb("Ask").enter_and_submit(NEW, query));
+    let needle = query.to_lowercase();
+    let matching = convs.iter().rev().filter(|c| needle.is_empty() || c.contains(&needle)).map(|c| c.row());
+    ask.into_iter().chain(matching).collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -219,6 +221,11 @@ impl Conv {
         if busy { view.refresh_ms(REFRESH_MS) } else { view }
     }
 
+    /// Whether any message contains `needle` (already lowercased).
+    fn contains(&self, needle: &str) -> bool {
+        lock(&self.state).messages.iter().any(|m| m.text.to_lowercase().contains(needle))
+    }
+
     fn row(&self) -> Item {
         let s = lock(&self.state);
         let title = s.messages.first().map_or("New conversation", |m| m.text.as_str());
@@ -337,6 +344,17 @@ mod tests {
         let rows: Vec<_> = items.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.tag.as_deref())).collect();
         assert_eq!(rows, [("second q", "", Some("Writing…")), ("first q", "answer one", None)]);
         assert_eq!(items[1].action, Some(barkley_plugin::Action::Enter { scope: "a".into(), submit: None }));
+    }
+
+    #[test]
+    fn query_filters_conversations_case_insensitively() {
+        let a = conv("a", &[(Role::User, "Rust lifetimes"), (Role::Assistant, "They track borrows")], 0);
+        let b = conv("b", &[(Role::User, "capital of France")], 0);
+        let titles = |q| list(&[Arc::clone(&a), Arc::clone(&b)], q).into_iter().map(|i| i.title).collect::<Vec<_>>();
+        assert_eq!(titles("BORROW"), ["BORROW", "Rust lifetimes"]);
+        assert_eq!(titles("france"), ["france", "capital of France"]);
+        assert_eq!(titles("zzz"), ["zzz"]);
+        assert_eq!(titles(""), ["capital of France", "Rust lifetimes"]);
     }
 
     #[test]

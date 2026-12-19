@@ -40,17 +40,19 @@ System Settings → General → Login Items.
 | Enter / click | run the selected row |
 | ⌘1 … ⌘9 | run that row (hold ⌘ to see the numbers) |
 | Esc / click outside | hide |
+| keyword + Space or Tab (`cl `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
+| ⌫ on an empty input | step back: out of a chat to the plugin's list, then remove the pill |
 
 Bundled plugins:
 
 | Type | Plugin | Does |
 |---|---|---|
 | `g rust lang` | Web search | Opens a Google search. Any query nothing else matched also gets a "Search Google for …" row. |
-| `g kl`, `g panel` | Bookmarks | Opens the URL you saved under that alias, ranked above the search row. `g` alone lists them all, plus **Edit bookmarks**. See [Bookmarks](#bookmarks). |
+| `b kl`, `b panel` | Bookmarks | Opens the URL you saved under that alias. `b` alone lists them all, plus **Edit bookmarks**. See [Bookmarks](#bookmarks). |
 | `10 km to mi`, `100 f in c`, `2 gb to mb` | Units | Converts length, mass, volume, temperature and data. Enter copies the number. |
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
-| `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
+| `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them, and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 
 ## Config
@@ -80,8 +82,8 @@ A folder in your plugins dir with the same name as a bundled plugin replaces the
 
 ### Bookmarks
 
-`~/Library/Application Support/Barkley/bookmarks.toml` is created on first `g`. Open it with
-`g` → **Edit bookmarks**. Edits apply on the next query, no reload needed.
+`~/Library/Application Support/Barkley/bookmarks.toml` is created on first `b`. Open it with
+`b` → **Edit bookmarks**. Edits apply on the next query, no reload needed.
 
 ```toml
 kl = "https://kleszcz.com.pl/"
@@ -90,8 +92,8 @@ panel = { url = "https://kleszcz.com.pl/panel/app", title = "Kleszcz panel" }
 
 An exact alias ranks first, then aliases starting with what you typed, then titles and URLs
 containing it. To keep the file elsewhere (e.g. dotfiles), set
-`[plugin.bookmarks.env] BARKLEY_BOOKMARKS_FILE = "~/dotfiles/bookmarks.toml"`. Bookmarks share
-the `g` keyword with web search; change it with `[plugin.bookmarks] keyword = "…"`.
+`[plugin.bookmarks.env] BARKLEY_BOOKMARKS_FILE = "~/dotfiles/bookmarks.toml"`. Change the
+keyword with `[plugin.bookmarks] keyword = "…"`.
 
 ### Claude
 
@@ -197,7 +199,7 @@ at `timeout_ms`.
 
 ```toml
 name = "Echo"
-keyword = "echo"     # optional; without it the plugin sees every keyword-less query
+keyword = "echo"     # optional, unique; without it the plugin sees every keyword-less query
 run = "./run.sh"     # relative to the plugin folder, exec'd directly (needs chmod +x)
 timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched
@@ -206,7 +208,8 @@ persistent = false   # optional; see "Persistent mode"
 GREETING = "hi"
 ```
 
-Plugins without a keyword run on every query, so keep them fast and return no rows when the text
+Each keyword belongs to one plugin: a second plugin claiming it isn't loaded, and the menu shows
+why. Plugins without a keyword run on every query, so keep them fast and return no rows when the text
 isn't for them (units does this). A plugin typed by its keyword alone (`audio`) gets an empty query.
 
 ### Rust plugins

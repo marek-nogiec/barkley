@@ -102,6 +102,10 @@ impl Item {
 
 pub trait Plugin: Send + Sync {
     fn id(&self) -> &str;
+    /// Display name, e.g. for the pill when the input is pinned to this plugin.
+    fn name(&self) -> &str {
+        self.id()
+    }
     /// `Some("g")` = only consulted when the query starts with `"g "`.
     fn keyword(&self) -> Option<&str>;
     /// Consulted only when no other plugin produced results.

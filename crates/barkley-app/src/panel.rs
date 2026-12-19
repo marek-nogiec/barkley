@@ -42,6 +42,13 @@ const WINDOW_H_FALLBACK: f64 = 900.0;
 /// Neither region takes more than this share of the screen height.
 const REGION_MAX_SHARE: f64 = 0.6;
 
+/// Where the query text starts (after the magnifier), and its height.
+const FIELD_X: f64 = 64.0;
+const FIELD_TEXT_H: f64 = 34.0;
+/// The plugin pill left of the query.
+const PILL_H: f64 = 30.0;
+const PILL_PAD: f64 = 12.0;
+
 /// Horizontal inset of the selection pill inside the panel.
 const PILL_INSET: f64 = 10.0;
 const ICON: f64 = 30.0;
@@ -242,6 +249,9 @@ pub struct PanelUi {
     above: Region,
     below: Region,
     layout: Cell<Layout>,
+    /// Left of the field: the plugin the input is pinned to.
+    pill: Retained<NSBox>,
+    pill_label: Retained<NSTextField>,
     /// Right edge of the bar: spins while the view says it's busy.
     busy: Retained<objc2_app_kit::NSProgressIndicator>,
     /// Window height (the screen's visible height).
@@ -303,10 +313,12 @@ impl PanelUi {
             iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
             bar.addSubview(&iv);
         }
-        let text_h = 34.0;
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(mtm),
-            NSRect::new(NSPoint::new(64.0, (FIELD_H - text_h) / 2.0), NSSize::new(WIDTH - 64.0 - 24.0, text_h)),
+            NSRect::new(
+                NSPoint::new(FIELD_X, (FIELD_H - FIELD_TEXT_H) / 2.0),
+                NSSize::new(WIDTH - FIELD_X - 24.0 - 18.0 - 8.0, FIELD_TEXT_H),
+            ),
         );
         field.setBezeled(false);
         field.setBordered(false);
@@ -363,6 +375,22 @@ impl PanelUi {
         unsafe { busy.stopAnimation(None) };
         bar.addSubview(&busy);
 
+        let pill = NSBox::initWithFrame(
+            NSBox::alloc(mtm),
+            NSRect::new(NSPoint::new(FIELD_X, (FIELD_H - PILL_H) / 2.0), NSSize::new(0.0, PILL_H)),
+        );
+        pill.setBoxType(NSBoxType::Custom);
+        pill.setBorderWidth(0.0);
+        pill.setCornerRadius(PILL_H / 2.0);
+        pill.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.22));
+        pill.setContentViewMargins(NSSize::new(0.0, 0.0));
+        pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        pill.setHidden(true);
+        let pill_label = label(mtm, "", 17.0, NSRect::ZERO);
+        pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
+        pill.addSubview(&pill_label);
+        bar.addSubview(&pill);
+
         let (above, below) = (Region::new(mtm), Region::new(mtm));
         content.addSubview(&above.scroll);
         content.addSubview(&below.scroll);
@@ -380,6 +408,8 @@ impl PanelUi {
             above,
             below,
             layout: Cell::new(EMPTY),
+            pill,
+            pill_label,
             busy,
             win_h: Cell::new(WINDOW_H_FALLBACK),
         };
@@ -408,6 +438,28 @@ impl PanelUi {
         self.apply(Layout { above, below }, animate);
         self.above.scroll_to_bottom();
         unsafe { if view.busy { self.busy.startAnimation(None) } else { self.busy.stopAnimation(None) } }
+    }
+
+    /// Show `label` as a pill left of the field (input pinned to a plugin), or hide it.
+    pub fn set_pill(&self, label: Option<&str>) {
+        let field_y = self.field.frame().origin.y;
+        let field_w = |x: f64| WIDTH - x - 24.0 - 18.0 - 8.0;
+        let Some(text) = label else {
+            self.pill.setHidden(true);
+            self.field
+                .setFrame(NSRect::new(NSPoint::new(FIELD_X, field_y), NSSize::new(field_w(FIELD_X), FIELD_TEXT_H)));
+            return;
+        };
+        self.pill_label.setStringValue(&NSString::from_str(text));
+        let text_w = self.pill_label.cell().map_or(80.0, |c| c.cellSize().width).ceil();
+        let w = text_w + 2.0 * PILL_PAD;
+        self.pill.setFrame(NSRect::new(NSPoint::new(FIELD_X, (FIELD_H - PILL_H) / 2.0), NSSize::new(w, PILL_H)));
+        let label_h = 22.0;
+        self.pill_label
+            .setFrame(NSRect::new(NSPoint::new(PILL_PAD, (PILL_H - label_h) / 2.0), NSSize::new(text_w, label_h)));
+        self.pill.setHidden(false);
+        let x = FIELD_X + w + 10.0;
+        self.field.setFrame(NSRect::new(NSPoint::new(x, field_y), NSSize::new(field_w(x), FIELD_TEXT_H)));
     }
 
     /// Window-space y of the bar's top when nothing is above it: 25 % down the screen.

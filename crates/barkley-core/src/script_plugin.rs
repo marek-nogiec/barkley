@@ -310,6 +310,10 @@ impl Plugin for ScriptPlugin {
         self.manifest.keyword.as_deref()
     }
 
+    fn name(&self) -> &str {
+        &self.manifest.name
+    }
+
     fn is_fallback(&self) -> bool {
         self.manifest.fallback
     }
@@ -334,7 +338,7 @@ pub fn load_all(dirs: &[PathBuf], overrides: &BTreeMap<String, PluginOverride>) 
         }
     }
 
-    let mut plugins = Vec::new();
+    let mut plugins: Vec<ScriptPlugin> = Vec::new();
     let mut errors = Vec::new();
     for (name, dir) in found {
         let o = overrides.get(&name);
@@ -345,6 +349,16 @@ pub fn load_all(dirs: &[PathBuf], overrides: &BTreeMap<String, PluginOverride>) 
             Ok(mut p) => {
                 if let Some(o) = o {
                     p.apply(o);
+                }
+                // A keyword pins the input to one plugin, so it must be unique.
+                let taken = p.keyword().and_then(|k| plugins.iter().find(|q| q.keyword() == Some(k)));
+                if let Some(q) = taken {
+                    errors.push(format!(
+                        "{name}: keyword \"{}\" is already used by {}; set another with [plugin.{name}] keyword = \"…\"",
+                        p.keyword().unwrap_or_default(),
+                        q.id()
+                    ));
+                    continue;
                 }
                 plugins.push(p);
             }
@@ -589,6 +603,29 @@ done
         let names: Vec<_> = plugins.iter().map(|p| (p.id(), p.manifest().name.as_str())).collect();
         assert_eq!(names, [("good", "G"), ("shadowed", "User")]);
         assert_eq!(errors.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_keyword_is_rejected() {
+        let root = std::env::temp_dir().join(format!("barkley-dupkw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, kw) in [("a", "g"), ("b", "g"), ("c", "h")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("manifest.toml"),
+                format!("name = \"{dir}\"\nkeyword = \"{kw}\"\nrun = \"./x\"\n"),
+            )
+            .unwrap();
+        }
+        let (plugins, errors) = load_all(std::slice::from_ref(&root), &BTreeMap::new());
+        assert_eq!(plugins.iter().map(|p| p.id()).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("b: keyword \"g\" is already used by a"), "{}", errors[0]);
+        // Renaming it in config.toml fixes the clash.
+        let o = [("b".to_string(), PluginOverride { keyword: Some("bb".into()), ..Default::default() })].into();
+        let (plugins, errors) = load_all(std::slice::from_ref(&root), &o);
+        assert_eq!((plugins.len(), errors.len()), (3, 0));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

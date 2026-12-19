@@ -25,6 +25,11 @@ impl Dispatcher {
         self.plugins.iter().find(|p| p.id() == id).cloned()
     }
 
+    /// The plugin that owns `keyword` (keywords are unique, see `load_all`).
+    pub fn by_keyword(&self, keyword: &str) -> Option<&Arc<dyn Plugin>> {
+        self.plugins.iter().find(|p| p.keyword() == Some(keyword))
+    }
+
     /// The view for what's typed in the search field.
     pub fn search(&self, raw: &str) -> View {
         let q = Query::parse(raw);
@@ -243,6 +248,13 @@ mod tests {
         let d = Dispatcher::new(vec![p("fb", None, true, vec![("fallback", 1)])]);
         assert!(d.search("   ").is_empty());
         assert!(d.search("   ").items().is_empty());
+    }
+
+    #[test]
+    fn by_keyword_finds_the_owner() {
+        let d = Dispatcher::new(vec![p("a", Some("g"), false, vec![]), p("chat", Some("cl"), false, vec![])]);
+        assert_eq!(d.by_keyword("cl").map(|p| p.id()), Some("chat"));
+        assert!(d.by_keyword("zz").is_none());
     }
 
     #[test]
