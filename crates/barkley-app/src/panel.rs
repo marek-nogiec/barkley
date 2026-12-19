@@ -1,6 +1,7 @@
 //! The search panel: a transparent non-activating NSPanel holding one Liquid
 //! Glass shape (macOS 26+). With no results it is a capsule search bar; with
-//! results it grows downward into a rounded panel, Spotlight-style.
+//! results it grows downward into a rounded panel, Spotlight-style. In chat
+//! mode it grows upward instead, keeping the input under the latest message.
 
 use std::cell::Cell;
 
@@ -17,9 +18,10 @@ use objc2_app_kit::{
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CALayer;
 
-use barkley_core::{Action, Icon, Item};
+use barkley_core::{Action, ChatState, Icon, Item};
 
 use crate::anim;
+use crate::chat_view::ChatView;
 use crate::controller::{self, Controller};
 
 /// Width of the glass panel.
@@ -33,9 +35,12 @@ const CORNER: f64 = FIELD_H / 2.0;
 const LIST_PAD: f64 = 8.0;
 pub const ROW_H: f64 = 56.0;
 const MAX_ROWS: usize = barkley_core::dispatch::MAX_RESULTS;
-/// The window is always tall enough for a full list; everything outside the
-/// glass is transparent and lets clicks through.
-const WINDOW_H: f64 = 2.0 * MARGIN + FIELD_H + 1.0 + 2.0 * LIST_PAD + MAX_ROWS as f64 * ROW_H;
+/// The window spans the screen's full height so the glass can grow down
+/// (results) or up (chat); everything outside the glass is transparent and
+/// lets clicks through.
+const WINDOW_H_FALLBACK: f64 = 900.0;
+/// Chat never takes more than this share of the screen height.
+const CHAT_MAX_SHARE: f64 = 0.6;
 
 /// Horizontal inset of the selection pill inside the panel.
 const PILL_INSET: f64 = 10.0;
@@ -196,19 +201,36 @@ fn command_chars(event: &NSEvent) -> Option<String> {
     Some(event.charactersIgnoringModifiers()?.to_string())
 }
 
+/// What the glass is currently shaped for.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// Search bar with `n` result rows below it.
+    List(usize),
+    /// `height` of conversation above the input.
+    Chat(f64),
+}
+
 pub struct PanelUi {
     pub panel: Retained<Panel>,
     pub field: Retained<NSTextField>,
     pub table: Retained<NSTableView>,
     glass: Retained<NSGlassEffectView>,
     content: Retained<FlippedView>,
+    /// Magnifier + field; moves to the bottom of the glass in chat mode.
+    bar: Retained<NSView>,
     separator: Retained<Hairline>,
-    rows: Cell<usize>,
+    results: Retained<NSScrollView>,
+    chat: ChatView,
+    layout: Cell<Layout>,
+    /// Right edge of the bar: spins while Claude is still writing.
+    busy: Retained<objc2_app_kit::NSProgressIndicator>,
+    /// Window height (the screen's visible height).
+    win_h: Cell<f64>,
 }
 
 impl PanelUi {
     pub fn build(mtm: MainThreadMarker, controller: &Controller) -> Self {
-        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_W, WINDOW_H));
+        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_W, WINDOW_H_FALLBACK));
         let style = NSWindowStyleMask::Borderless
             | NSWindowStyleMask::NonactivatingPanel
             | NSWindowStyleMask::FullSizeContentView;
@@ -246,7 +268,6 @@ impl PanelUi {
         glass.setCornerRadius(CORNER);
         // Frost it more than the default so text behind doesn't compete with results.
         glass.setTintColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(0.55)));
-        glass.setFrame(glass_frame(0));
         root.addSubview(&glass);
 
         let content = FlippedView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, FIELD_H)));
@@ -254,11 +275,13 @@ impl PanelUi {
         glass.setContentView(Some(&content));
 
         // Search row.
+        let bar = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, FIELD_H)));
+        content.addSubview(&bar);
         if let Some(icon) = symbol("magnifyingglass", 22.0, unsafe { NSFontWeightMedium }) {
             let iv = NSImageView::imageViewWithImage(&icon, mtm);
             iv.setFrame(NSRect::new(NSPoint::new(24.0, (FIELD_H - 28.0) / 2.0), NSSize::new(28.0, 28.0)));
             iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-            content.addSubview(&iv);
+            bar.addSubview(&iv);
         }
         let text_h = 34.0;
         let field = NSTextField::initWithFrame(
@@ -275,7 +298,7 @@ impl PanelUi {
         field.setUsesSingleLineMode(true);
         // SAFETY: delegate is weak; the controller lives for the whole process.
         unsafe { field.setDelegate(Some(ProtocolObject::from_ref(controller))) };
-        content.addSubview(&field);
+        bar.addSubview(&field);
 
         // Hairline between the query and the results.
         let separator = Hairline::new(mtm, NSRect::new(NSPoint::new(20.0, FIELD_H), NSSize::new(WIDTH - 40.0, 1.0)));
@@ -309,29 +332,121 @@ impl PanelUi {
         scroll.setHasVerticalScroller(false);
         content.addSubview(&scroll);
 
-        Self { panel, field, table, glass, content, separator, rows: Cell::new(0) }
+        let busy = crate::chat_view::spinner(
+            mtm,
+            NSRect::new(NSPoint::new(WIDTH - 24.0 - 18.0, (FIELD_H - 18.0) / 2.0), NSSize::new(18.0, 18.0)),
+        );
+        unsafe { busy.stopAnimation(None) };
+        bar.addSubview(&busy);
+
+        let chat = ChatView::build(mtm);
+        chat.scroll.setHidden(true);
+        content.addSubview(&chat.scroll);
+
+        let ui = Self {
+            panel,
+            field,
+            table,
+            glass,
+            content,
+            bar,
+            separator,
+            results: scroll,
+            chat,
+            layout: Cell::new(Layout::List(0)),
+            busy,
+            win_h: Cell::new(WINDOW_H_FALLBACK),
+        };
+        ui.apply(Layout::List(0), false);
+        ui
     }
 
     /// Grow or shrink the glass to fit `rows`, top edge fixed.
     pub fn fit_rows(&self, rows: usize, animate: bool) {
-        let before = self.rows.replace(rows);
-        let frame = glass_frame(rows);
+        self.apply(Layout::List(rows), animate);
+    }
+
+    /// Show `state` above the input, growing upward to fit.
+    pub fn show_chat(&self, mtm: MainThreadMarker, state: &ChatState, animate: bool) {
+        let content_h = self.chat.show(mtm, state);
+        let height = content_h.min(self.win_h.get() * CHAT_MAX_SHARE).round();
+        self.apply(Layout::Chat(height), animate);
+        self.chat.scroll_to_bottom();
+        self.set_busy(state.busy);
+    }
+
+    fn set_busy(&self, busy: bool) {
+        unsafe { if busy { self.busy.startAnimation(None) } else { self.busy.stopAnimation(None) } }
+    }
+
+    pub fn in_chat(&self) -> bool {
+        matches!(self.layout.get(), Layout::Chat(_))
+    }
+
+    /// Back to the search layout; forgets the rendered conversation.
+    pub fn leave_chat(&self) {
+        self.chat.clear();
+        self.set_busy(false);
+        self.apply(Layout::List(0), false);
+    }
+
+    /// Window-space y of the glass top in list mode: 25 % down the screen.
+    fn bar_top(&self) -> f64 {
+        (self.win_h.get() * 0.75).round()
+    }
+
+    /// Glass frame (window coordinates) and where the bar sits inside it (from the top).
+    fn frames(&self, layout: Layout) -> (NSRect, f64) {
+        match layout {
+            Layout::List(rows) => {
+                let h = glass_height(rows);
+                (NSRect::new(NSPoint::new(MARGIN, self.bar_top() - h), NSSize::new(WIDTH, h)), 0.0)
+            }
+            Layout::Chat(chat_h) => {
+                let above = if chat_h > 0.0 { chat_h + 1.0 } else { 0.0 };
+                let h = above + FIELD_H;
+                // Grow upward from the bar; past the screen top, push the bar down instead.
+                let top = (self.bar_top() + above).min(self.win_h.get() - MARGIN);
+                (NSRect::new(NSPoint::new(MARGIN, top - h), NSSize::new(WIDTH, h)), above)
+            }
+        }
+    }
+
+    fn apply(&self, layout: Layout, animate: bool) {
+        let before = self.layout.replace(layout);
+        let (frame, bar_y) = self.frames(layout);
         let bounds = NSRect::new(NSPoint::ZERO, frame.size);
-        let separator_alpha = if rows == 0 { 0.0 } else { 1.0 };
-        if !animate || anim::reduce_motion() || before == rows {
+        let bar = NSRect::new(NSPoint::new(0.0, bar_y), NSSize::new(WIDTH, FIELD_H));
+        let (separator, separator_alpha) = match layout {
+            Layout::List(rows) => (FIELD_H, if rows == 0 { 0.0 } else { 1.0 }),
+            Layout::Chat(h) => (bar_y - 1.0, if h > 0.0 { 1.0 } else { 0.0 }),
+        };
+        let separator = NSRect::new(NSPoint::new(20.0, separator), NSSize::new(WIDTH - 40.0, 1.0));
+        let chat_frame = NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, (bar_y - 1.0).max(0.0)));
+        self.results.setHidden(matches!(layout, Layout::Chat(_)));
+        self.chat.scroll.setHidden(matches!(layout, Layout::List(_)));
+        self.chat.scroll.setFrame(chat_frame);
+
+        let mode_change = std::mem::discriminant(&before) != std::mem::discriminant(&layout);
+        if !animate || anim::reduce_motion() || before == layout || mode_change {
             self.glass.setFrame(frame);
             self.content.setFrame(bounds);
+            self.bar.setFrame(bar);
+            self.separator.setFrame(separator);
             self.separator.setAlphaValue(separator_alpha);
             return;
         }
-        let (glass, content, separator) = (self.glass.clone(), self.content.clone(), self.separator.clone());
-        let duration = if rows < before { 0.18 } else { 0.26 };
+        let (glass, content, bar_view, sep) =
+            (self.glass.clone(), self.content.clone(), self.bar.clone(), self.separator.clone());
+        let shrinking = frame.size.height < self.glass.frame().size.height;
         anim::group(
-            duration,
+            if shrinking { 0.18 } else { 0.26 },
             move || {
                 glass.animator().setFrame(frame);
                 content.animator().setFrame(bounds);
-                separator.animator().setAlphaValue(separator_alpha);
+                bar_view.animator().setFrame(bar);
+                sep.animator().setFrame(separator);
+                sep.animator().setAlphaValue(separator_alpha);
             },
             || {},
         );
@@ -339,7 +454,8 @@ impl PanelUi {
 
     /// The point the panel pops out of: the centre of the search bar.
     fn pop_anchor(&self) -> (f64, f64) {
-        (MARGIN + WIDTH / 2.0, WINDOW_H - MARGIN - FIELD_H / 2.0)
+        let (frame, bar_y) = self.frames(self.layout.get());
+        (MARGIN + WIDTH / 2.0, frame.origin.y + frame.size.height - bar_y - FIELD_H / 2.0)
     }
 
     fn root_layer(&self) -> Option<Retained<CALayer>> {
@@ -400,28 +516,29 @@ impl PanelUi {
         }
     }
 
-    /// Centre horizontally on the screen under the mouse; search bar top at 25 % height.
+    /// Cover the full height of the screen under the mouse, centred
+    /// horizontally; the search bar's top sits 25 % down.
     pub fn position(&self, mtm: MainThreadMarker) {
         let mouse = NSEvent::mouseLocation();
         let screens = NSScreen::screens(mtm);
         let screen = screens.iter().find(|s| point_in_rect(mouse, s.frame())).or_else(|| NSScreen::mainScreen(mtm));
         let Some(screen) = screen else { return };
         let vf = screen.visibleFrame();
-        let top = vf.origin.y + vf.size.height * 0.75 + MARGIN;
         let x = vf.origin.x + (vf.size.width - WINDOW_W) / 2.0;
+        self.win_h.set(vf.size.height);
         self.panel
-            .setFrame_display(NSRect::new(NSPoint::new(x, top - WINDOW_H), NSSize::new(WINDOW_W, WINDOW_H)), true);
+            .setFrame_display(NSRect::new(NSPoint::new(x, vf.origin.y), NSSize::new(WINDOW_W, vf.size.height)), true);
+        self.apply(self.layout.get(), false);
+    }
+
+    /// Placeholder text: the search prompt, or the reply prompt in chat mode.
+    pub fn set_placeholder(&self, text: &str) {
+        self.field.setPlaceholderString(Some(&NSString::from_str(text)));
     }
 }
 
 fn glass_height(rows: usize) -> f64 {
     if rows == 0 { FIELD_H } else { FIELD_H + 1.0 + 2.0 * LIST_PAD + rows as f64 * ROW_H }
-}
-
-/// Glass frame in window coordinates, top edge fixed.
-fn glass_frame(rows: usize) -> NSRect {
-    let h = glass_height(rows);
-    NSRect::new(NSPoint::new(MARGIN, WINDOW_H - MARGIN - h), NSSize::new(WIDTH, h))
 }
 
 fn point_in_rect(p: NSPoint, r: NSRect) -> bool {
@@ -451,6 +568,7 @@ pub fn verb(item: &Item) -> Option<&str> {
         Action::OpenUrl(_) => Some("Open"),
         Action::Copy(_) => Some("Copy"),
         Action::Run { .. } => Some("Run"),
+        Action::Chat { .. } => Some("Open"),
     }
 }
 

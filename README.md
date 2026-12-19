@@ -50,6 +50,7 @@ Bundled plugins:
 | `10 km to mi`, `100 f in c`, `2 gb to mb` | Units | Converts length, mass, volume, temperature and data. Enter copies the number. |
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
+| `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 
 ## Config
@@ -91,6 +92,22 @@ An exact alias ranks first, then aliases starting with what you typed, then titl
 containing it. To keep the file elsewhere (e.g. dotfiles), set
 `[plugin.bookmarks.env] BARKLEY_BOOKMARKS_FILE = "~/dotfiles/bookmarks.toml"`. Bookmarks share
 the `g` keyword with web search; change it with `[plugin.bookmarks] keyword = "…"`.
+
+### Claude
+
+`cl <question>` starts a conversation on Sonnet at medium effort through your local Claude Code
+CLI (`claude`), so it uses your own Claude sign-in and needs no API key. Each conversation is one
+`claude` process with no tools and nothing saved to `claude --resume`. They end when Barkley quits.
+
+In a conversation, Enter sends, ⌫ on an empty field goes back to the list, Esc hides. Change the
+model or effort in config.toml:
+
+```toml
+[plugin.claude.env]
+BARKLEY_CLAUDE_MODEL = "opus"     # default "sonnet"
+BARKLEY_CLAUDE_EFFORT = "low"     # default "medium"
+BARKLEY_CLAUDE_FAST = "1"         # fast mode; only some models (Opus) support it
+```
 
 ## Plugins
 
@@ -238,6 +255,16 @@ running. Each query arrives as a line on stdin, `{"id": 7, "query": "…"}`, and
 with one line, `{"id": 7, "items": […]}`. Use it when startup is expensive. The audio plugin does,
 because CoreAudio's handshake costs ~80 ms per process. A timeout or crash kills the process, and it
 restarts on the next query. `barkley_plugin::run` does all of this for you.
+
+### Chat
+
+A persistent plugin can also open a chat view (the [Claude](plugins/claude) plugin does). A row with
+`{"type": "chat", "message": "…"}` starts a conversation, `{"type": "chat", "session": "…"}` opens
+one. The view then sends `{"id": 8, "chat": {"session": "…", "send": "…"}}` (no `send` = just
+asking for the current state) and the plugin answers at once with
+`{"id": 8, "chat": {"session": "…", "messages": [{"role": "user", "text": "…"}, …], "busy": true}}`,
+doing the slow work in the background. While `busy` is true the view polls about 8 times a second,
+which is also how replies stream in. `barkley_plugin::run_chat` handles the protocol.
 
 ### Shipping a plugin with Barkley
 

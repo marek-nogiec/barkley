@@ -43,5 +43,5 @@ features = [
     "NSScrollView", "NSClipView", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSFontDescriptor", "NSImage", "NSImageView",
     "NSImageCell", "NSGlassEffectView", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility",
     "NSPasteboard", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSMenu", "NSMenuItem",
-    "NSGraphics", "NSParagraphStyle", "NSUserInterfaceLayout", "NSBezierPath", "NSBox", "NSBitmapImageRep", "NSImageRep", "NSTableHeaderView", "NSUserInterfaceItemIdentification",
+    "NSGraphics", "NSParagraphStyle", "NSUserInterfaceLayout", "NSBezierPath", "NSBox", "NSProgressIndicator", "NSBitmapImageRep", "NSImageRep", "NSTableHeaderView", "NSUserInterfaceItemIdentification",
 ]

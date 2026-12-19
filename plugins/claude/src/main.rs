@@ -1,0 +1,330 @@
+//! `cl <question>`: chat with Claude in the Barkley panel.
+//!
+//! Each conversation is one long-running `claude -p` process (Claude Code CLI,
+//! stream-json in and out, driven through the `claude-codes` crate), so it
+//! keeps going while the panel is hidden. `cl` alone lists the conversations.
+//! Everything lives in this persistent plugin process; quitting Barkley ends them.
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use barkley_plugin::{ChatMessage, ChatState, Item, Role};
+use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent};
+use claude_codes::{ClaudeInput, ClaudeOutput, SyncClient};
+
+const SYSTEM_PROMPT: &str = "You are Claude, answering in Barkley, a small macOS launcher panel. \
+Answers are shown as plain text, not rendered Markdown: be concise, use short paragraphs and \
+simple dash lists, and avoid tables, headings and bold.";
+
+const ICON: &str = "bubble.left.and.text.bubble.right";
+
+fn main() {
+    let convs: Mutex<Vec<Arc<Conv>>> = Mutex::new(Vec::new());
+    let next_id = std::cell::Cell::new(1u64);
+    barkley_plugin::run_chat(
+        |query| list(&lock(&convs), query),
+        |req| {
+            let mut convs = lock(&convs);
+            match req.session {
+                None => {
+                    let id = format!("c{}-{}", std::process::id(), next_id.replace(next_id.get() + 1));
+                    let conv = Conv::start(id);
+                    if let Some(text) = req.send {
+                        conv.send(text);
+                    }
+                    let state = conv.state();
+                    convs.push(conv);
+                    state
+                }
+                Some(id) => match convs.iter().find(|c| c.id == id) {
+                    Some(conv) => {
+                        if let Some(text) = req.send {
+                            conv.send(text);
+                        }
+                        conv.state()
+                    }
+                    None => ChatState {
+                        session: id,
+                        error: Some("This conversation has ended. Start a new one with cl.".into()),
+                        ..ChatState::default()
+                    },
+                },
+            }
+        },
+    );
+}
+
+/// `cl` alone: the conversations, newest first. `cl <text>`: a row that starts one.
+fn list(convs: &[Arc<Conv>], query: &str) -> Vec<Item> {
+    let query = query.trim();
+    if !query.is_empty() {
+        return vec![Item::new(query).subtitle("Ask Claude").symbol("sparkle").verb("Ask").new_chat(query)];
+    }
+    if convs.is_empty() {
+        return vec![Item::new("Ask Claude").subtitle("Type cl and your question").symbol("sparkle")];
+    }
+    convs.iter().rev().map(|c| c.row()).collect()
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One conversation: its transcript, plus a worker thread that owns the
+/// `claude` process and works through `queue`.
+struct Conv {
+    id: String,
+    state: Mutex<Transcript>,
+    queue: Sender<String>,
+}
+
+#[derive(Default)]
+struct Transcript {
+    messages: Vec<ChatMessage>,
+    /// Messages sent but not answered yet.
+    pending: usize,
+    error: Option<String>,
+}
+
+impl Conv {
+    fn start(id: String) -> Arc<Self> {
+        let (queue, rx) = mpsc::channel::<String>();
+        let conv = Arc::new(Self { id, state: Mutex::new(Transcript::default()), queue });
+        let worker = Arc::clone(&conv);
+        std::thread::spawn(move || {
+            let (mut client, stderr) = match spawn_claude() {
+                Ok(c) => c,
+                Err(e) => return worker.fail(e),
+            };
+            for text in rx {
+                if let Err(e) = worker.turn(&mut client, text) {
+                    let detail = lock(&stderr).clone();
+                    return worker.fail(if detail.is_empty() { e } else { format!("{e}: {detail}") });
+                }
+            }
+        });
+        conv
+    }
+
+    fn send(&self, text: String) {
+        let mut s = lock(&self.state);
+        if s.error.is_some() {
+            return; // the worker is gone
+        }
+        s.messages.push(ChatMessage { role: Role::User, text: text.clone() });
+        s.pending += 1;
+        drop(s);
+        let _ = self.queue.send(text);
+    }
+
+    /// One question → one answer, streamed into the last message.
+    fn turn(&self, client: &mut SyncClient, text: String) -> Result<(), String> {
+        lock(&self.state).messages.push(ChatMessage { role: Role::Assistant, text: String::new() });
+        let stream = client.query_stream(ClaudeInput::user_message_without_session(text)).map_err(|e| e.to_string())?;
+        let mut done = false;
+        for out in stream {
+            match out.map_err(|e| e.to_string())? {
+                ClaudeOutput::StreamEvent(ev) => {
+                    if let StreamEvent::ContentBlockDelta(d) = ev.event
+                        && let ContentDelta::Text(t) = d.delta
+                    {
+                        self.with_answer(|a| a.push_str(&t.text));
+                    }
+                }
+                // The finished message is authoritative (covers missed deltas).
+                ClaudeOutput::Assistant(msg) => {
+                    let full: String = msg
+                        .message
+                        .content
+                        .iter()
+                        .filter_map(|b| if let ContentBlock::Text(t) = b { Some(t.text.as_str()) } else { None })
+                        .collect();
+                    if !full.is_empty() {
+                        self.with_answer(|a| *a = full);
+                    }
+                }
+                ClaudeOutput::Error(e) => self.with_answer(|a| {
+                    if a.is_empty() {
+                        *a = format!("Error: {}", e.error.message);
+                    }
+                }),
+                ClaudeOutput::Result(r) => {
+                    if r.is_error {
+                        let why = r.result.clone().or_else(|| r.errors.first().cloned());
+                        let why = why.unwrap_or_else(|| "Claude Code reported an error".into());
+                        self.with_answer(|a| {
+                            if a.is_empty() {
+                                *a = format!("Error: {why}");
+                            }
+                        });
+                    }
+                    done = true;
+                }
+                _ => {}
+            }
+        }
+        let mut s = lock(&self.state);
+        s.pending = s.pending.saturating_sub(1);
+        if done { Ok(()) } else { Err("claude exited".into()) }
+    }
+
+    fn with_answer(&self, f: impl FnOnce(&mut String)) {
+        if let Some(m) = lock(&self.state).messages.last_mut().filter(|m| m.role == Role::Assistant) {
+            f(&mut m.text);
+        }
+    }
+
+    fn fail(&self, error: String) {
+        let mut s = lock(&self.state);
+        s.pending = 0;
+        s.error = Some(error);
+    }
+
+    fn state(&self) -> ChatState {
+        let s = lock(&self.state);
+        ChatState {
+            session: self.id.clone(),
+            messages: s.messages.clone(),
+            busy: s.pending > 0,
+            error: s.error.clone(),
+        }
+    }
+
+    fn row(&self) -> Item {
+        let s = lock(&self.state);
+        let title = s.messages.first().map_or("New conversation", |m| m.text.as_str());
+        let last_answer = s.messages.iter().rev().find(|m| m.role == Role::Assistant && !m.text.is_empty());
+        let subtitle = match (&s.error, last_answer) {
+            (Some(e), _) => e.clone(),
+            (None, Some(m)) => m.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string(),
+            (None, None) => String::new(),
+        };
+        let item = Item::new(one_line(title)).subtitle(one_line(&subtitle)).symbol(ICON).verb("Open");
+        let item = if s.pending > 0 { item.tag("Writing…") } else { item };
+        item.open_chat(&self.id)
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Start `claude` for one conversation. Also returns its last stderr line, for errors.
+fn spawn_claude() -> Result<(SyncClient, Arc<Mutex<String>>), String> {
+    let env = |k: &str, default: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or(default.into());
+    let bin = claude_bin().ok_or("Claude Code (claude) not found. Install it, or set BARKLEY_CLAUDE_BIN.")?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(["--print", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json"])
+        .arg("--include-partial-messages")
+        .args(["--model", &env("BARKLEY_CLAUDE_MODEL", "sonnet")])
+        .args(["--effort", &env("BARKLEY_CLAUDE_EFFORT", "medium")])
+        // A plain chat: no tools, no MCP servers, nothing saved to `claude --resume`.
+        .args(["--tools", ""])
+        .arg("--strict-mcp-config")
+        .arg("--no-session-persistence")
+        .args(["--system-prompt", SYSTEM_PROMPT]);
+    if env("BARKLEY_CLAUDE_FAST", "0") == "1" {
+        cmd.args(["--settings", r#"{"fastMode":true}"#]);
+    }
+    // Outside any project, so no project CLAUDE.md is pulled in.
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.current_dir(home);
+    }
+    // When Barkley itself was started from inside Claude Code.
+    for k in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION"] {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't start {}: {e}", bin.display()))?;
+
+    let last_err = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let last = Arc::clone(&last_err);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    *lock(&last) = line.trim().to_string();
+                }
+            }
+        });
+    }
+    Ok((SyncClient::new(child).map_err(|e| e.to_string())?, last_err))
+}
+
+/// `$BARKLEY_CLAUDE_BIN`, then `$PATH`, then the usual install spots: apps
+/// started from Finder get a minimal `$PATH`.
+fn claude_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BARKLEY_CLAUDE_BIN").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain([
+            home.join(".local/bin"),
+            home.join(".claude/local"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .map(|dir| dir.join("claude"))
+        .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conv(id: &str, messages: &[(Role, &str)], pending: usize) -> Arc<Conv> {
+        let (queue, _rx) = mpsc::channel();
+        let transcript = Transcript {
+            messages: messages.iter().map(|(role, t)| ChatMessage { role: *role, text: t.to_string() }).collect(),
+            pending,
+            error: None,
+        };
+        Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), queue })
+    }
+
+    #[test]
+    fn question_offers_a_new_chat() {
+        let items = list(&[], " why is the sky blue ");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "why is the sky blue");
+        assert_eq!(
+            items[0].action,
+            Some(barkley_plugin::Action::Chat { session: None, message: Some("why is the sky blue".into()) })
+        );
+    }
+
+    #[test]
+    fn bare_keyword_lists_conversations_newest_first() {
+        let a = conv("a", &[(Role::User, "first q"), (Role::Assistant, "\nanswer one\nmore")], 0);
+        let b = conv("b", &[(Role::User, "second\nq")], 1);
+        let items = list(&[a, b], "");
+        let rows: Vec<_> = items.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.tag.as_deref())).collect();
+        assert_eq!(rows, [("second q", "", Some("Writing…")), ("first q", "answer one", None)]);
+        assert_eq!(items[1].action, Some(barkley_plugin::Action::Chat { session: Some("a".into()), message: None }));
+    }
+
+    #[test]
+    fn no_conversations_shows_a_hint() {
+        let items = list(&[], "");
+        assert_eq!(items[0].title, "Ask Claude");
+        assert!(items[0].action.is_none());
+    }
+
+    #[test]
+    fn send_records_the_message_and_marks_busy() {
+        let c = conv("x", &[], 0);
+        c.send("hi".into());
+        let s = c.state();
+        assert!(s.busy);
+        assert_eq!(s.messages, [ChatMessage { role: Role::User, text: "hi".into() }]);
+    }
+}

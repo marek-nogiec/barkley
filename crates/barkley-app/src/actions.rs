@@ -11,7 +11,8 @@ pub fn perform(action: &Action, what: String) {
         Action::OpenUrl(url) => open_url(url),
         Action::Copy(text) => copy(text),
         Action::Run { cmd, args } => run(cmd, args, what),
-        Action::Nothing => {}
+        // Handled by the controller: it opens the chat view, not an action.
+        Action::Chat { .. } | Action::Nothing => {}
     }
 }
 

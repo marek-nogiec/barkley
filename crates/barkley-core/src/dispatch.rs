@@ -23,6 +23,10 @@ impl Dispatcher {
         &self.plugins
     }
 
+    pub fn plugin(&self, id: &str) -> Option<Arc<dyn Plugin>> {
+        self.plugins.iter().find(|p| p.id() == id).cloned()
+    }
+
     /// Start a new query generation. Results from older generations are stale.
     pub fn next_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1

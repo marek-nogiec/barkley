@@ -4,9 +4,10 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use barkley_core::{Dispatcher, Item, Settings};
+use barkley_core::{Action, ChatMessage, ChatRequest, ChatState, Dispatcher, Item, Plugin, Role, Settings};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -40,7 +41,21 @@ pub struct Ivars {
     /// Row whose cell currently shows the ↩ accessory.
     selected: Cell<Option<usize>>,
     command_held: Cell<bool>,
+    /// Set while the panel shows a conversation instead of results.
+    chat: RefCell<Option<Chat>>,
+    /// Bumped on every chat request; stale poll loops stop and their states are dropped.
+    chat_token: Arc<AtomicU64>,
 }
+
+/// The conversation on screen.
+struct Chat {
+    plugin: Arc<dyn Plugin>,
+    /// What was last rendered; `session` is empty until the plugin names it.
+    state: ChatState,
+}
+
+const SEARCH_PLACEHOLDER: &str = "Woof?";
+const REPLY_PLACEHOLDER: &str = "Reply…";
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements; no Drop impl.
@@ -191,6 +206,8 @@ impl Controller {
             visibility: Cell::new(0),
             selected: Cell::new(None),
             command_held: Cell::new(false),
+            chat: RefCell::new(None),
+            chat_token: Arc::new(AtomicU64::new(0)),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.reload();
@@ -225,6 +242,9 @@ impl Controller {
 
     /// Keyboard commands from the query field's editor.
     fn handle_command(&self, cmd: Sel) -> bool {
+        if self.ivars().chat.borrow().is_some() {
+            return self.handle_chat_command(cmd);
+        }
         if cmd == sel!(moveUp:) {
             self.move_selection(-1);
         } else if cmd == sel!(moveDown:) {
@@ -237,6 +257,99 @@ impl Controller {
             return false;
         }
         true
+    }
+
+    /// In chat mode: Enter sends, ⌫ on an empty field goes back to the list.
+    fn handle_chat_command(&self, cmd: Sel) -> bool {
+        let empty = self.ui().field.stringValue().length() == 0;
+        if cmd == sel!(insertNewline:) {
+            self.send_reply();
+        } else if cmd == sel!(cancelOperation:) {
+            self.hide();
+        } else if cmd == sel!(deleteBackward:) && empty {
+            self.leave_chat(true);
+        } else if cmd == sel!(moveUp:) || cmd == sel!(moveDown:) {
+            // Nothing to select.
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Switch the panel to a conversation of plugin `plugin_id`: an existing
+    /// one (`session`), or a new one starting with `message`.
+    fn enter_chat(&self, plugin_id: &str, session: Option<String>, message: Option<String>) {
+        let Some(plugin) = self.ivars().dispatcher.borrow().plugin(plugin_id) else {
+            return self.action_failed("Open chat", &format!("plugin {plugin_id} isn't loaded"));
+        };
+        self.ivars().dispatcher.borrow().next_generation(); // drop in-flight results
+        self.ivars().items.borrow_mut().clear();
+        self.ivars().selected.set(None);
+        let ui = self.ui();
+        ui.table.reloadData();
+        ui.field.setStringValue(&NSString::from_str(""));
+        ui.set_placeholder(REPLY_PLACEHOLDER);
+
+        // Show the question (or the old conversation's last state) right away.
+        let messages = message.iter().map(|t| ChatMessage { role: Role::User, text: t.clone() }).collect();
+        let state = ChatState { session: session.clone().unwrap_or_default(), messages, busy: true, error: None };
+        ui.show_chat(self.mtm(), &state, true);
+        *self.ivars().chat.borrow_mut() = Some(Chat { plugin: Arc::clone(&plugin), state });
+        self.chat_request(plugin, ChatRequest { session, send: message });
+    }
+
+    fn chat_request(&self, plugin: Arc<dyn Plugin>, req: ChatRequest) {
+        let token = self.ivars().chat_token.fetch_add(1, Ordering::SeqCst) + 1;
+        bridge::chat(plugin, req, Arc::clone(&self.ivars().chat_token), token);
+    }
+
+    /// Enter in chat mode: send the field's text, unless a reply is still coming.
+    fn send_reply(&self) {
+        let ui = self.ui();
+        let text = ui.field.stringValue().to_string().trim().to_string();
+        let mut guard = self.ivars().chat.borrow_mut();
+        let Some(chat) = guard.as_mut() else { return };
+        if text.is_empty() || chat.state.busy || chat.state.session.is_empty() {
+            return;
+        }
+        ui.field.setStringValue(&NSString::from_str(""));
+        chat.state.messages.push(ChatMessage { role: Role::User, text: text.clone() });
+        chat.state.busy = true;
+        ui.show_chat(self.mtm(), &chat.state, true);
+        let req = ChatRequest { session: Some(chat.state.session.clone()), send: Some(text) };
+        let plugin = Arc::clone(&chat.plugin);
+        drop(guard);
+        self.chat_request(plugin, req);
+    }
+
+    /// A chat state (or error) for request `token` arrived.
+    pub fn chat_ready(&self, token: u64, result: Result<ChatState, String>) {
+        if self.ivars().chat_token.load(Ordering::SeqCst) != token {
+            return;
+        }
+        let mut chat = self.ivars().chat.borrow_mut();
+        let Some(chat) = chat.as_mut() else { return };
+        match result {
+            Ok(state) => chat.state = state,
+            Err(e) => {
+                chat.state.busy = false;
+                chat.state.error = Some(e);
+            }
+        }
+        self.ui().show_chat(self.mtm(), &chat.state, self.ivars().shown.get());
+    }
+
+    /// Back to search. With `to_list`, show the plugin's conversation list
+    /// (its bare keyword), so the chat is one Enter away.
+    fn leave_chat(&self, to_list: bool) {
+        let Some(chat) = self.ivars().chat.borrow_mut().take() else { return };
+        self.ivars().chat_token.fetch_add(1, Ordering::SeqCst);
+        let ui = self.ui();
+        ui.leave_chat();
+        ui.set_placeholder(SEARCH_PLACEHOLDER);
+        let keyword = chat.plugin.keyword().filter(|_| to_list).unwrap_or("");
+        ui.field.setStringValue(&NSString::from_str(keyword));
+        self.query_changed();
     }
 
     fn cell_for_row(&self, table: &NSTableView, row: usize) -> Option<Retained<NSView>> {
@@ -297,6 +410,8 @@ impl Controller {
         if self.ivars().ui.get().is_none() {
             return; // Not finished launching yet.
         }
+        // A conversation keeps running while hidden; reopening lists the conversations.
+        self.leave_chat(true);
         let ui = self.ui();
         let started = Instant::now();
         self.ivars().shown.set(true);
@@ -318,6 +433,7 @@ impl Controller {
             return;
         }
         self.ivars().command_held.set(false);
+        self.ivars().chat_token.fetch_add(1, Ordering::SeqCst); // stop polling
         let token = self.ivars().visibility.get() + 1;
         self.ivars().visibility.set(token);
         ui.dismiss(move || {
@@ -330,6 +446,9 @@ impl Controller {
     }
 
     fn query_changed(&self) {
+        if self.ivars().chat.borrow().is_some() {
+            return; // typing a reply
+        }
         let text = self.ui().field.stringValue().to_string();
         let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
         if text.trim().is_empty() {
@@ -392,7 +511,9 @@ impl Controller {
 
     pub fn run_row(&self, row: usize) {
         let Some(item) = self.ivars().items.borrow().get(row).cloned() else { return };
-        if item.action != barkley_core::Action::Nothing {
+        if let Action::Chat { plugin, session, message } = item.action {
+            self.enter_chat(&plugin, session, message);
+        } else if item.action != Action::Nothing {
             self.hide();
             let verb = crate::panel::verb(&item).unwrap_or("Run");
             actions::perform(&item.action, format!("{verb} {}", item.title));
@@ -401,6 +522,7 @@ impl Controller {
 
     /// A background action failed: reopen the panel with the reason.
     pub fn action_failed(&self, what: &str, detail: &str) {
+        self.leave_chat(false);
         if !self.ivars().shown.get() {
             self.show();
         }
@@ -458,6 +580,9 @@ impl Controller {
                 for it in c.ivars().items.borrow().iter() {
                     eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.icon, it.action);
                 }
+                if let Ok(secs) = std::env::var("BARKLEY_SMOKE_CHAT") {
+                    return c.smoke_chat(secs.parse().unwrap_or(10.0));
+                }
                 c.move_selection(1);
                 eprintln!("smoke: after down, selected={}", ui.table.selectedRow());
                 if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
@@ -474,6 +599,46 @@ impl Controller {
             });
         });
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, false, &block) };
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Controller {
+    /// Debug-only: with `BARKLEY_SMOKE_CHAT=<seconds>`, open the first row if
+    /// it is a chat, wait, then log the conversation (and snapshot) and exit.
+    fn smoke_chat(&self, secs: f64) {
+        let first = self.ivars().items.borrow().first().cloned();
+        if !matches!(first.map(|i| i.action), Some(Action::Chat { .. })) {
+            eprintln!("smoke: first row isn't a chat");
+            std::process::exit(1);
+        }
+        self.run_row(0);
+        let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            with(|c| {
+                let ui = c.ui();
+                let f = ui.panel.frame();
+                eprintln!(
+                    "smoke: chat={} window=({:.0},{:.0} {:.0}x{:.0})",
+                    ui.in_chat(),
+                    f.origin.x,
+                    f.origin.y,
+                    f.size.width,
+                    f.size.height
+                );
+                if let Some(chat) = c.ivars().chat.borrow().as_ref() {
+                    let s = &chat.state;
+                    eprintln!("smoke:   session={} busy={} error={:?}", s.session, s.busy, s.error);
+                    for m in &s.messages {
+                        eprintln!("smoke:   {:?}: {}", m.role, m.text.replace('\n', " / "));
+                    }
+                }
+                if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
+                    ui.snapshot(&path);
+                }
+                std::process::exit(0);
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
     }
 }
 
@@ -538,6 +703,10 @@ pub fn select_query() {
 
 pub fn hover(window_point: objc2_foundation::NSPoint) {
     with(|c| c.hover(window_point));
+}
+
+pub fn chat_ready(token: u64, result: Result<ChatState, String>) {
+    with(|c| c.chat_ready(token, result));
 }
 
 pub fn results_ready(dispatcher: &Arc<Dispatcher>, generation: u64, items: Vec<Item>) {

@@ -3,6 +3,7 @@
 mod actions;
 mod anim;
 mod bridge;
+mod chat_view;
 mod controller;
 mod edit_menu;
 mod hotkey;

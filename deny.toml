@@ -7,6 +7,11 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained; it comes in through claude-codes (the Claude plugin),
+    # which only uses it for timestamps in parsed CLI messages. No vulnerability.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via claude-codes; unmaintained, not vulnerable" },
+]
 
 [licenses]
 version = 2

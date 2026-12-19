@@ -135,7 +135,8 @@ impl ScriptPlugin {
             let msg = stderr.lines().next().unwrap_or("").trim();
             return Err(format!("exited with {status}{}{msg}", if msg.is_empty() { "" } else { ": " }));
         }
-        parse_output(&stdout, &self.dir)
+        let out: proto::Output = serde_json::from_slice(&stdout).map_err(|e| format!("invalid JSON output: {e}"))?;
+        Ok(convert(out.items, &self.dir, &self.id))
     }
 
     fn spawn_persistent(&self) -> Result<Persistent, String> {
@@ -163,6 +164,12 @@ impl ScriptPlugin {
     }
 
     fn run_persistent(&self, arg: &str) -> Result<Vec<Item>, String> {
+        let resp = self.request(arg, None)?;
+        Ok(convert(resp.items, &self.dir, &self.id))
+    }
+
+    /// One request/response round trip with the persistent process, starting it if needed.
+    fn request(&self, query: &str, chat: Option<proto::ChatRequest>) -> Result<proto::Response, String> {
         let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(self.spawn_persistent()?);
@@ -170,7 +177,7 @@ impl ScriptPlugin {
         let p = slot.as_mut().expect("just set");
 
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let req = serde_json::to_string(&proto::Request { id, query: arg.to_string() }).expect("serializes");
+        let req = serde_json::to_string(&proto::Request { id, query: query.to_string(), chat }).expect("serializes");
         if writeln!(p.stdin, "{req}").and_then(|()| p.stdin.flush()).is_err() {
             stop(slot.take());
             return Err("plugin exited; restarting on next query".into());
@@ -180,7 +187,7 @@ impl ScriptPlugin {
         loop {
             match p.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => match serde_json::from_str::<proto::Response>(&line) {
-                    Ok(resp) if resp.id == id => return Ok(convert(resp.items, &self.dir)),
+                    Ok(resp) if resp.id == id => return Ok(resp),
                     Ok(_) => {} // answer to an earlier, abandoned request
                     Err(e) => return Err(format!("invalid JSON output: {e}")),
                 },
@@ -213,11 +220,12 @@ fn stop(p: Option<Persistent>) {
 /// Parse one-shot stdout JSON.
 pub fn parse_output(stdout: &[u8], dir: &Path) -> Result<Vec<Item>, String> {
     let out: proto::Output = serde_json::from_slice(stdout).map_err(|e| format!("invalid JSON output: {e}"))?;
-    Ok(convert(out.items, dir))
+    Ok(convert(out.items, dir, ""))
 }
 
 /// Protocol items → app items. Items without a score rank in printed order.
-fn convert(items: Vec<proto::Item>, dir: &Path) -> Vec<Item> {
+/// `plugin` is the id chat actions are routed back to.
+fn convert(items: Vec<proto::Item>, dir: &Path, plugin: &str) -> Vec<Item> {
     let n = items.len() as u32;
     items
         .into_iter()
@@ -231,6 +239,9 @@ fn convert(items: Vec<proto::Item>, dir: &Path) -> Vec<Item> {
                 Some(proto::Action::OpenUrl { url }) => Action::OpenUrl(url),
                 Some(proto::Action::Copy { text }) => Action::Copy(text),
                 Some(proto::Action::Run { cmd, args }) => Action::Run { cmd, args },
+                Some(proto::Action::Chat { session, message }) => {
+                    Action::Chat { plugin: plugin.to_string(), session, message }
+                }
             },
             icon: it.icon.map(|i| match i {
                 proto::Icon::Symbol { symbol } => Icon::Symbol(symbol),
@@ -273,6 +284,13 @@ impl Plugin for ScriptPlugin {
             if q.keyword.is_some() && q.keyword.as_deref() == self.keyword() { q.args.as_str() } else { q.text() };
         let result = if self.manifest.persistent { self.run_persistent(arg) } else { self.run_once(arg) };
         result.unwrap_or_else(|e| vec![Item::error(format!("{}: plugin error", self.manifest.name), e)])
+    }
+
+    fn chat(&self, req: proto::ChatRequest) -> Result<proto::ChatState, String> {
+        if !self.manifest.persistent {
+            return Err(format!("{}: chat needs persistent = true", self.manifest.name));
+        }
+        self.request("", Some(req))?.chat.ok_or_else(|| format!("{}: no chat in response", self.manifest.name))
     }
 }
 
@@ -429,6 +447,34 @@ done
         assert!(a.starts_with("one pid="), "{a}");
         assert!(b.starts_with("two pid="), "{b}");
         assert_eq!(a.split("pid=").nth(1), b.split("pid=").nth(1), "same process");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_request_reaches_persistent_plugin() {
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+  case "$line" in
+    *'"chat"'*) printf '{"id":%s,"chat":{"session":"s1","messages":[{"role":"user","text":"hi"}],"busy":true}}\n' "$id" ;;
+    *) printf '{"id":%s,"items":[{"title":"t","action":{"type":"chat","session":"s1"}}]}\n' "$id" ;;
+  esac
+done
+"#;
+        let dir = make_plugin("chat", "name = \"C\"\nkeyword = \"c\"\npersistent = true\nrun = \"./run.sh\"\n", script);
+        let p = ScriptPlugin::load(&dir).unwrap();
+        let item = p.query(&Query::parse("c x")).remove(0);
+        let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(item.action, Action::Chat { plugin: id, session: Some("s1".into()), message: None });
+        let state = p.chat(proto::ChatRequest { session: None, send: Some("hi".into()) }).unwrap();
+        assert_eq!((state.session.as_str(), state.busy, state.messages.len()), ("s1", true, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chat_needs_persistent_plugin() {
+        let dir = make_plugin("chat-once", "name = \"C\"\nrun = \"./run.sh\"\n", ECHO);
+        assert!(ScriptPlugin::load(&dir).unwrap().chat(proto::ChatRequest::default()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

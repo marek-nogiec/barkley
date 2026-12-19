@@ -30,7 +30,17 @@ impl Query {
 pub enum Action {
     OpenUrl(String),
     Copy(String),
-    Run { cmd: String, args: Vec<String> },
+    Run {
+        cmd: String,
+        args: Vec<String>,
+    },
+    /// Open the chat view, talking to plugin `plugin` (its id). Without
+    /// `session`, start a new conversation with `message`.
+    Chat {
+        plugin: String,
+        session: Option<String>,
+        message: Option<String>,
+    },
     Nothing,
 }
 
@@ -99,7 +109,13 @@ pub trait Plugin: Send + Sync {
         false
     }
     fn query(&self, q: &Query) -> Vec<Item>;
+    /// Chat view request; see `barkley_plugin::ChatRequest`. Must return quickly.
+    fn chat(&self, _req: ChatRequest) -> Result<ChatState, String> {
+        Err(format!("{} has no chat", self.id()))
+    }
 }
+
+pub use barkley_plugin::{ChatMessage, ChatRequest, ChatState, Role};
 
 #[cfg(test)]
 mod tests {

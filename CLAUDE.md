@@ -72,6 +72,11 @@ folder with the same name wins, and `[plugin.<folder>]` overrides in config.toml
 - The `Controller` lives in a `thread_local`, reached through free functions (`toggle_panel`,
   `run_row`, `hover`, …) that `Panel` overrides and callbacks call.
 
+**Chat mode** (`Action::Chat`, `Plugin::chat`): a chat row switches the panel to a conversation
+instead of running an action. `bridge::chat` polls the plugin (persistent only) while `busy`, tagged
+with `chat_token`; bumping the token (new message, hide, leave) stops the loop. The window spans the
+screen's height; list mode grows the glass down from the bar, chat mode grows it up (`panel::frames`).
+
 **Hotkeys** (`hotkey.rs`): double-⌘ is a pure state machine (`DoubleTap`, unit-tested) fed by NSEvent
 global and local monitors. It needs Accessibility, which is polled until granted. The ⌥Space chord
 uses the `global-hotkey` crate and needs no permission.
