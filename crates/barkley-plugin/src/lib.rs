@@ -10,10 +10,18 @@
 //! the plugin answers each with one [`Response`] line. [`run`] handles both
 //! modes, so plugin code doesn't change.
 //!
-//! Persistent plugins can also hold conversations: a row with a
-//! [`Action::Chat`] action switches the panel into a chat view, which then
-//! sends [`ChatRequest`]s (in [`Request::chat`]) and renders the
-//! [`ChatState`] that comes back (in [`Response::chat`]). See [`run_chat`].
+//! ## Views
+//!
+//! `items` is shorthand for the common case: a list of rows under the input.
+//! A plugin can instead return a [`View`]: element trees ([`Node`]) for the
+//! regions above and below the input. Barkley lays them out, sizes and
+//! animates the panel; it doesn't know what the elements mean.
+//!
+//! A row with [`Action::Enter`] hands the input to its plugin under a
+//! *scope* (an id the plugin picks). Until you leave, typing sends
+//! [`Event::Query`] and Enter sends [`Event::Submit`], both with that scope.
+//! A view with `refresh_ms` is asked for again ([`Event::Refresh`]) after that
+//! long, which is how a plugin shows work in progress. See [`run_view`].
 //!
 //! ```no_run
 //! use barkley_plugin::{Item, run};
@@ -25,69 +33,216 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What a plugin prints: `items` (rows under the input) or a whole `view`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
+    #[serde(default)]
     pub items: Vec<Item>,
+    /// Wins over `items` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<View>,
 }
 
 /// Persistent mode: one line on the plugin's stdin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
+    /// The text in the input (keyword stripped when routed by keyword).
     #[serde(default)]
     pub query: String,
-    /// Set instead of `query` when the chat view talks to the plugin.
+    /// The scope the input belongs to, after an [`Action::Enter`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chat: Option<ChatRequest>,
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Event::is_query")]
+    pub event: Event,
+}
+
+/// Why Barkley is asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    /// The input changed (or the view opened).
+    #[default]
+    Query,
+    /// Enter in a scope with no row selected; `query` is the text sent.
+    Submit,
+    /// The previous view asked to be refreshed (`refresh_ms`).
+    Refresh,
+}
+
+impl Event {
+    fn is_query(&self) -> bool {
+        *self == Event::Query
+    }
 }
 
 /// Persistent mode: one line on the plugin's stdout, answering [`Request`] `id`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
     pub id: u64,
     #[serde(default)]
     pub items: Vec<Item>,
-    /// The answer to a [`Request::chat`].
+    /// Wins over `items` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chat: Option<ChatState>,
+    pub view: Option<View>,
 }
 
-/// From the chat view: send a message, or (with `send` unset) just ask for
-/// the current state. The plugin must answer at once and do slow work in the
-/// background; the view polls while [`ChatState::busy`] is true.
+/// Everything around the input.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatRequest {
-    /// Unset: start a new conversation (then `send` is its first message).
+pub struct View {
+    /// Shown above the input; the panel grows upward to fit, newest at the bottom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
+    pub above: Option<Node>,
+    /// Shown below the input. A top-level [`Node::List`] here is the
+    /// selectable result list (arrows, hover, ⌘1–9, Enter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub send: Option<String>,
-}
-
-/// A conversation as the chat view shows it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatState {
-    pub session: String,
-    pub messages: Vec<ChatMessage>,
-    /// A reply is still being written; the view keeps polling.
-    #[serde(default)]
+    pub below: Option<Node>,
+    /// The input's placeholder while this view is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Ask again ([`Event::Refresh`]) after this many ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_ms: Option<u64>,
+    /// Shows a spinner in the input bar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub busy: bool,
-    /// Shown under the messages, e.g. "claude exited".
+    /// Moves the input to another scope, e.g. from `"new"` to the id the
+    /// plugin just created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub scope: Option<String>,
 }
 
+/// One element of a view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub role: Role,
-    pub text: String,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Node {
+    /// Rows, the same as `items`.
+    List { items: Vec<Item> },
+    /// Children stacked top to bottom, `gap` points apart.
+    Column {
+        children: Vec<Node>,
+        #[serde(default = "default_gap")]
+        gap: u32,
+    },
+    /// Wrapping text.
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "TextStyle::is_body")]
+        style: TextStyle,
+        #[serde(default, skip_serializing_if = "Align::is_leading")]
+        align: Align,
+        /// Inline markup: `**bold**`, `*italic*`, `` `code` ``.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        markdown: bool,
+    },
+    /// A rounded, tinted box around `child`, at most 3/4 of the width.
+    Bubble {
+        child: Box<Node>,
+        #[serde(default, skip_serializing_if = "Align::is_leading")]
+        align: Align,
+    },
+    /// An activity spinner, with an optional label next to it.
+    Spinner {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// A hairline.
+    Divider,
+    /// An element this version of Barkley doesn't know; shown as a note.
+    #[serde(other)]
+    Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn default_gap() -> u32 {
+    12
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Role {
-    User,
-    Assistant,
+pub enum TextStyle {
+    #[default]
+    Body,
+    /// Smaller and dimmer.
+    Secondary,
+    Error,
+}
+
+impl TextStyle {
+    fn is_body(&self) -> bool {
+        *self == TextStyle::Body
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    #[default]
+    Leading,
+    Trailing,
+}
+
+impl Align {
+    fn is_leading(&self) -> bool {
+        *self == Align::Leading
+    }
+}
+
+impl View {
+    /// Rows under the input: what `items` means.
+    pub fn list(items: Vec<Item>) -> Self {
+        Self { below: Some(Node::List { items }), ..Self::default() }
+    }
+
+    pub fn above(mut self, node: Node) -> Self {
+        self.above = Some(node);
+        self
+    }
+
+    pub fn placeholder(mut self, p: impl Into<String>) -> Self {
+        self.placeholder = Some(p.into());
+        self
+    }
+
+    pub fn refresh_ms(mut self, ms: u64) -> Self {
+        self.refresh_ms = Some(ms);
+        self
+    }
+
+    pub fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
+    }
+
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+}
+
+impl Node {
+    pub fn column(children: Vec<Node>) -> Self {
+        Node::Column { children, gap: default_gap() }
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        Node::Text { text: text.into(), style: TextStyle::Body, align: Align::Leading, markdown: false }
+    }
+
+    pub fn styled(text: impl Into<String>, style: TextStyle) -> Self {
+        Node::Text { text: text.into(), style, align: Align::Leading, markdown: false }
+    }
+
+    pub fn markdown(text: impl Into<String>) -> Self {
+        Node::Text { text: text.into(), style: TextStyle::Body, align: Align::Leading, markdown: true }
+    }
+
+    pub fn bubble(child: Node, align: Align) -> Self {
+        Node::Bubble { child: Box::new(child), align }
+    }
+
+    pub fn spinner(label: Option<&str>) -> Self {
+        Node::Spinner { label: label.map(str::to_string) }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,13 +279,12 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
-    /// Open the chat view on conversation `session` (persistent plugins only).
-    /// Without `session`, start a new one whose first message is `message`.
-    Chat {
+    /// Hand the input to this plugin under `scope` (persistent plugins).
+    /// With `submit`, send that text as an [`Event::Submit`] right away.
+    Enter {
+        scope: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
+        submit: Option<String>,
     },
 }
 
@@ -188,15 +342,15 @@ impl Item {
         self
     }
 
-    /// Open conversation `session` in the chat view.
-    pub fn open_chat(mut self, session: impl Into<String>) -> Self {
-        self.action = Some(Action::Chat { session: Some(session.into()), message: None });
+    /// Hand the input to this plugin under `scope`.
+    pub fn enter(mut self, scope: impl Into<String>) -> Self {
+        self.action = Some(Action::Enter { scope: scope.into(), submit: None });
         self
     }
 
-    /// Start a new conversation with `message` as its first message.
-    pub fn new_chat(mut self, message: impl Into<String>) -> Self {
-        self.action = Some(Action::Chat { session: None, message: Some(message.into()) });
+    /// Enter `scope` and submit `text` in it straight away.
+    pub fn enter_and_submit(mut self, scope: impl Into<String>, text: impl Into<String>) -> Self {
+        self.action = Some(Action::Enter { scope: scope.into(), submit: Some(text.into()) });
         self
     }
 }
@@ -208,55 +362,59 @@ pub fn query() -> String {
 
 /// Print items as the protocol JSON.
 pub fn print(items: Vec<Item>) {
-    let out = serde_json::to_string(&Output { items }).expect("items serialize");
+    let out = serde_json::to_string(&Output { items, view: None }).expect("items serialize");
     println!("{out}");
 }
 
 /// Read the query, call `f`, print its items. In persistent mode, keep
 /// answering requests from stdin until it closes.
 pub fn run(mut f: impl FnMut(&str) -> Vec<Item>) {
+    run_view(move |req| View::list(f(&req.query)));
+}
+
+/// Like [`run`], for a plugin that returns whole views and handles events.
+/// Scopes and refreshes need persistent mode to keep state between calls;
+/// in one-shot mode the request is rebuilt from argv and `$BARKLEY_SCOPE`.
+pub fn run_view(mut f: impl FnMut(&Request) -> View) {
     if std::env::var_os("BARKLEY_PERSISTENT").is_some_and(|v| v == "1") {
-        serve(std::io::stdin().lock(), std::io::stdout().lock(), f);
+        serve_view(std::io::stdin().lock(), std::io::stdout().lock(), f);
     } else {
-        print(f(&query()));
+        let req = Request { id: 0, query: query(), scope: std::env::var("BARKLEY_SCOPE").ok(), event: Event::Query };
+        let out = Output::from(f(&req));
+        println!("{}", serde_json::to_string(&out).expect("view serializes"));
     }
 }
 
-/// Like [`run`], for a plugin with a chat view: `chat` answers [`ChatRequest`]s.
-/// Chat needs persistent mode (`persistent = true`), since conversations live
-/// in the plugin process.
-pub fn run_chat(mut f: impl FnMut(&str) -> Vec<Item>, chat: impl FnMut(ChatRequest) -> ChatState) {
-    if std::env::var_os("BARKLEY_PERSISTENT").is_some_and(|v| v == "1") {
-        serve_chat(std::io::stdin().lock(), std::io::stdout().lock(), f, chat);
-    } else {
-        print(f(&query()));
+impl From<View> for Output {
+    /// A plain list prints as `items`, so the output stays readable.
+    fn from(view: View) -> Self {
+        match view {
+            View {
+                above: None,
+                below: Some(Node::List { items }),
+                placeholder: None,
+                refresh_ms: None,
+                busy: false,
+                scope: None,
+            } => Output { items, view: None },
+            view => Output { items: Vec::new(), view: Some(view) },
+        }
     }
 }
 
-/// The persistent-mode loop over any line reader/writer (testable).
-pub fn serve(input: impl std::io::BufRead, output: impl std::io::Write, f: impl FnMut(&str) -> Vec<Item>) {
-    serve_chat(input, output, f, |req| ChatState {
-        session: req.session.unwrap_or_default(),
-        error: Some("this plugin has no chat".into()),
-        ..ChatState::default()
-    });
+/// The persistent-mode loop for item plugins over any line reader/writer (testable).
+pub fn serve(input: impl std::io::BufRead, output: impl std::io::Write, mut f: impl FnMut(&str) -> Vec<Item>) {
+    serve_view(input, output, move |req| View::list(f(&req.query)));
 }
 
-/// [`serve`] plus chat requests.
-pub fn serve_chat(
-    input: impl std::io::BufRead,
-    mut output: impl std::io::Write,
-    mut f: impl FnMut(&str) -> Vec<Item>,
-    mut chat: impl FnMut(ChatRequest) -> ChatState,
-) {
+/// The persistent-mode loop for view plugins.
+pub fn serve_view(input: impl std::io::BufRead, mut output: impl std::io::Write, mut f: impl FnMut(&Request) -> View) {
     for line in input.lines() {
         let Ok(line) = line else { break };
         let Ok(req) = serde_json::from_str::<Request>(&line) else { continue };
-        let resp = match req.chat {
-            Some(c) => Response { id: req.id, items: Vec::new(), chat: Some(chat(c)) },
-            None => Response { id: req.id, items: f(&req.query), chat: None },
-        };
-        let json = serde_json::to_string(&resp).expect("items serialize");
+        let out = Output::from(f(&req));
+        let resp = Response { id: req.id, items: out.items, view: out.view };
+        let json = serde_json::to_string(&resp).expect("view serializes");
         if writeln!(output, "{json}").and_then(|()| output.flush()).is_err() {
             break;
         }
@@ -274,8 +432,10 @@ mod tests {
             Item::new("b").subtitle("s").run("say", ["hi"]),
             Item::new("c").copy("t").score(5),
             Item { icon: Some(Icon::Path { path: "i.png".into() }), ..Item::new("d") },
+            Item::new("e").enter("s1"),
+            Item::new("f").enter_and_submit("new", "hello"),
         ];
-        let json = serde_json::to_string(&Output { items: items.clone() }).unwrap();
+        let json = serde_json::to_string(&Output { items: items.clone(), view: None }).unwrap();
         let back: Output = serde_json::from_str(&json).unwrap();
         assert_eq!(back.items, items);
     }
@@ -284,6 +444,35 @@ mod tests {
     fn minimal_json_parses() {
         let out: Output = serde_json::from_str(r#"{"items":[{"title":"x"}]}"#).unwrap();
         assert_eq!(out.items, [Item::new("x")]);
+        assert_eq!(out.view, None);
+    }
+
+    #[test]
+    fn view_round_trips_and_unknown_elements_parse() {
+        let view = View::default()
+            .above(Node::column(vec![
+                Node::bubble(Node::text("hi"), Align::Trailing),
+                Node::markdown("**yo**"),
+                Node::spinner(Some("Thinking…")),
+                Node::Divider,
+                Node::styled("oops", TextStyle::Error),
+            ]))
+            .placeholder("Reply…")
+            .refresh_ms(100)
+            .busy(true)
+            .scope("c1");
+        let json = serde_json::to_string(&Output::from(view.clone())).unwrap();
+        let back: Output = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.view, Some(view));
+
+        let future: Node = serde_json::from_str(r#"{"type":"chart","points":[1,2]}"#).unwrap();
+        assert_eq!(future, Node::Unknown);
+    }
+
+    #[test]
+    fn plain_list_view_prints_as_items() {
+        let out = Output::from(View::list(vec![Item::new("x")]));
+        assert_eq!(serde_json::to_string(&out).unwrap(), r#"{"items":[{"title":"x"}]}"#);
     }
 
     #[test]
@@ -296,47 +485,30 @@ mod tests {
         assert_eq!(
             lines,
             [
-                Response { id: 7, items: vec![Item::new("A")], chat: None },
-                Response { id: 8, items: vec![Item::new("B")], chat: None },
+                Response { id: 7, items: vec![Item::new("A")], view: None },
+                Response { id: 8, items: vec![Item::new("B")], view: None },
             ]
         );
     }
 
     #[test]
-    fn serve_chat_routes_chat_requests() {
-        let input = "{\"id\":1,\"chat\":{\"send\":\"hi\"}}\n{\"id\":2,\"query\":\"q\"}\n";
+    fn serve_view_passes_scope_and_event() {
+        let input = "{\"id\":1,\"query\":\"hi\",\"scope\":\"s\",\"event\":\"submit\"}\n{\"id\":2}\n";
         let mut out = Vec::new();
-        serve_chat(
-            input.as_bytes(),
-            &mut out,
-            |q| vec![Item::new(q)],
-            |req| ChatState {
-                session: "s1".into(),
-                messages: vec![ChatMessage { role: Role::User, text: req.send.unwrap_or_default() }],
-                busy: true,
-                error: None,
-            },
-        );
+        serve_view(input.as_bytes(), &mut out, |req| {
+            View::default().above(Node::text(format!("{:?} {:?} {}", req.event, req.scope, req.query)))
+        });
         let lines: Vec<Response> =
             String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        let chat = lines[0].chat.as_ref().unwrap();
-        assert_eq!((chat.session.as_str(), chat.messages[0].text.as_str(), chat.busy), ("s1", "hi", true));
-        assert_eq!(lines[1].items, [Item::new("q")]);
-        assert!(lines[1].chat.is_none());
-    }
-
-    #[test]
-    fn chat_actions_round_trip() {
-        let items = vec![Item::new("a").open_chat("s1"), Item::new("b").new_chat("hello")];
-        let json = serde_json::to_string(&Output { items: items.clone() }).unwrap();
-        assert!(json.contains(r#""type":"chat","session":"s1""#), "{json}");
-        let back: Output = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.items, items);
+        assert_eq!(lines[0].view.as_ref().unwrap().above, Some(Node::text("Submit Some(\"s\") hi")));
+        assert_eq!(lines[1].view.as_ref().unwrap().above, Some(Node::text("Query None ")));
     }
 
     #[test]
     fn skips_empty_fields_when_printing() {
         let json = serde_json::to_string(&Item::new("x")).unwrap();
         assert_eq!(json, r#"{"title":"x"}"#);
+        let req = serde_json::to_string(&Request { id: 1, query: "q".into(), ..Request::default() }).unwrap();
+        assert_eq!(req, r#"{"id":1,"query":"q"}"#);
     }
 }

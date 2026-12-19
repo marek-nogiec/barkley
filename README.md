@@ -122,8 +122,9 @@ shape works:
 - **Control:** quit a process, switch audio output, toggle dark mode, connect a VPN, run a script.
 - **Launch:** open a project in your editor, open a URL with the query filled in.
 
-Not a fit (yet): custom UI beyond rows, previews, rows that update on their own while you watch,
-or work that keeps running in the background with nothing typed. A command started by `run` can do
+Beyond rows, a plugin can return a [view](#views): text, bubbles, spinners and lists above or below
+the input, refreshed while work is in progress. Not a fit (yet): images and previews, or work that
+keeps running in the background with nothing typed. A command started by `run` can do
 anything once it's launched, though. If it fails, Barkley reopens with its last stderr line.
 
 ### Add one in two minutes
@@ -256,15 +257,46 @@ with one line, `{"id": 7, "items": […]}`. Use it when startup is expensive. Th
 because CoreAudio's handshake costs ~80 ms per process. A timeout or crash kills the process, and it
 restarts on the next query. `barkley_plugin::run` does all of this for you.
 
-### Chat
+### Views
 
-A persistent plugin can also open a chat view (the [Claude](plugins/claude) plugin does). A row with
-`{"type": "chat", "message": "…"}` starts a conversation, `{"type": "chat", "session": "…"}` opens
-one. The view then sends `{"id": 8, "chat": {"session": "…", "send": "…"}}` (no `send` = just
-asking for the current state) and the plugin answers at once with
-`{"id": 8, "chat": {"session": "…", "messages": [{"role": "user", "text": "…"}, …], "busy": true}}`,
-doing the slow work in the background. While `busy` is true the view polls about 8 times a second,
-which is also how replies stream in. `barkley_plugin::run_chat` handles the protocol.
+`items` is shorthand for a list of rows under the input. A plugin can return a `view` instead, with
+element trees for the regions `above` and `below` the input. Barkley sizes and animates the panel
+around them: `above` grows it upward and keeps the newest content in sight, `below` grows it down.
+A `list` that is the whole `below` region is the selectable result list.
+
+```json
+{"view": {
+  "above": {"type": "column", "children": [
+    {"type": "bubble", "align": "trailing", "child": {"type": "text", "text": "Why is the sky blue?"}},
+    {"type": "text", "text": "Because of **Rayleigh** scattering.", "markdown": true},
+    {"type": "spinner", "label": "Thinking…"}
+  ]},
+  "placeholder": "Reply…", "busy": true, "refresh_ms": 120
+}}
+```
+
+| Element | |
+|---|---|
+| `list` | `items`: rows, as above. |
+| `column` | `children`, stacked top to bottom, `gap` points apart (default 12). |
+| `text` | `text`; `style` `body` / `secondary` / `error`; `align` `leading` / `trailing`; `markdown: true` renders `**bold**`, `*italic*` and `` `code` ``. |
+| `bubble` | A tinted rounded box around `child`, at most ¾ wide; `align` as for text. |
+| `spinner` | Activity indicator with an optional `label`. |
+| `divider` | A hairline. |
+
+Unknown elements show a short note, so a plugin built for a newer Barkley still loads.
+
+View fields: `placeholder` for the input, `busy` (spinner in the input bar), `refresh_ms` (ask again
+after that long; how progress and streaming show up) and `scope` (below).
+
+**Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
+leave (⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing
+sends `"event": "query"` and Enter, with no row selected, `"event": "submit"`. `"submit": "text"`
+on the action sends that text straight away. A view's `scope` moves the input to another scope, e.g.
+from `"new"` to the conversation the plugin just created. Requests look like
+`{"id": 8, "query": "…", "scope": "c1", "event": "submit"}`; refreshes use `"event": "refresh"`.
+Scopes need persistent mode to keep state; one-shot plugins get `$BARKLEY_SCOPE` and `$BARKLEY_EVENT`.
+`barkley_plugin::run_view` handles both modes. The [Claude](plugins/claude) plugin is a full example.
 
 ### Shipping a plugin with Barkley
 

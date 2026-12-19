@@ -3,12 +3,12 @@
 mod actions;
 mod anim;
 mod bridge;
-mod chat_view;
 mod controller;
 mod edit_menu;
 mod hotkey;
 mod login_item;
 mod panel;
+mod render;
 mod status_item;
 
 use objc2::MainThreadMarker;

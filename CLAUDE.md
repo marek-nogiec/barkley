@@ -61,21 +61,27 @@ folder with the same name wins, and `[plugin.<folder>]` overrides in config.toml
 
 **Adding a protocol field** touches four places: `barkley_plugin::Item` (wire format + builder),
 `barkley_core::plugin::Item`, `convert()` in `script_plugin.rs`, and rendering in `panel.rs`
-(`make_cell`). `verb` and `tag` are examples.
+(`make_cell`). `verb` and `tag` are examples. **Adding an element** is the same walk for `Node`:
+`barkley_plugin::Node` (+ builder), `barkley_core::plugin::Node`, `convert_node()`, and `build()` in
+`render.rs`. Keep `Node::Unknown` as the serde fallback so old apps survive new plugins.
 
 **App threading:**
 - UI is main-thread only.
 - `bridge.rs` runs each search on a thread and hops results back with
-  `dispatch2::DispatchQueue::main()`. A generation counter in `Dispatcher` drops stale results.
+  `dispatch2::DispatchQueue::main()`. Each request carries a token from the controller; answers
+  for older tokens are dropped.
 - `actions::run` spawns commands detached. On non-zero exit it posts the last stderr line back to
   the main queue → `controller::action_failed`, which reopens the panel with an error row.
 - The `Controller` lives in a `thread_local`, reached through free functions (`toggle_panel`,
   `run_row`, `hover`, …) that `Panel` overrides and callbacks call.
 
-**Chat mode** (`Action::Chat`, `Plugin::chat`): a chat row switches the panel to a conversation
-instead of running an action. `bridge::chat` polls the plugin (persistent only) while `busy`, tagged
-with `chat_token`; bumping the token (new message, hide, leave) stops the loop. The window spans the
-screen's height; list mode grows the glass down from the bar, chat mode grows it up (`panel::frames`).
+**Views** (`View`, `Node`): plugins return element trees for the regions above/below the input;
+`render.rs` builds them, `panel::show_view` sizes and animates the glass. The app never knows what
+a plugin's view means. `Action::Enter` puts the input in a plugin's scope (`Controller::scope`);
+typing/Enter become `Event::Query`/`Submit` via `Dispatcher::scoped`. `refresh_ms` re-requests with
+the same token, so any newer request cancels it. The window spans the screen's height; `above` grows
+the glass up from the bar, `below` grows it down (`panel::frames`). Smoke a scope with
+`BARKLEY_SMOKE_ENTER=<seconds>` (runs the first row if it enters one, then logs the view).
 
 **Hotkeys** (`hotkey.rs`): double-⌘ is a pure state machine (`DoubleTap`, unit-tested) fed by NSEvent
 global and local monitors. It needs Accessibility, which is polled until granted. The ⌥Space chord

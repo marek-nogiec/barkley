@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use barkley_core::{Action, ChatMessage, ChatRequest, ChatState, Dispatcher, Item, Plugin, Role, Settings};
+use barkley_core::{Action, Dispatcher, Event, Item, Settings, View};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -21,6 +21,7 @@ use objc2_foundation::{
     NSNotificationSuspensionBehavior, NSString,
 };
 
+use crate::bridge::Source;
 use crate::hotkey::Hotkeys;
 use crate::panel::{self, Accessory, PanelUi, RowView};
 use crate::{actions, bridge, login_item, status_item};
@@ -33,7 +34,10 @@ pub struct Ivars {
     dispatcher: RefCell<Arc<Dispatcher>>,
     /// Config / plugin load problems, shown as rows while the query is empty.
     problems: RefCell<Vec<Item>>,
+    /// The selectable rows of `view`.
     items: RefCell<Vec<Item>>,
+    /// What's on screen.
+    view: RefCell<View>,
     /// Logical visibility; the window stays on screen while it fades out.
     shown: Cell<bool>,
     /// Bumped on every show/hide so a stale fade-out can't close a reopened panel.
@@ -41,21 +45,19 @@ pub struct Ivars {
     /// Row whose cell currently shows the ↩ accessory.
     selected: Cell<Option<usize>>,
     command_held: Cell<bool>,
-    /// Set while the panel shows a conversation instead of results.
-    chat: RefCell<Option<Chat>>,
-    /// Bumped on every chat request; stale poll loops stop and their states are dropped.
-    chat_token: Arc<AtomicU64>,
+    /// Set while the input belongs to a plugin (after an `Action::Enter`).
+    scope: RefCell<Option<Scope>>,
+    /// Bumped on every request; answers and refreshes for older tokens are dropped.
+    token: Arc<AtomicU64>,
 }
 
-/// The conversation on screen.
-struct Chat {
-    plugin: Arc<dyn Plugin>,
-    /// What was last rendered; `session` is empty until the plugin names it.
-    state: ChatState,
+/// Whose input it is: plugin id and the scope it chose.
+struct Scope {
+    plugin: String,
+    id: String,
 }
 
-const SEARCH_PLACEHOLDER: &str = "Woof?";
-const REPLY_PLACEHOLDER: &str = "Reply…";
+const PLACEHOLDER: &str = "Woof?";
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements; no Drop impl.
@@ -202,12 +204,13 @@ impl Controller {
             dispatcher: RefCell::new(Arc::new(Dispatcher::default())),
             problems: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
+            view: RefCell::new(View::default()),
             shown: Cell::new(false),
             visibility: Cell::new(0),
             selected: Cell::new(None),
             command_held: Cell::new(false),
-            chat: RefCell::new(None),
-            chat_token: Arc::new(AtomicU64::new(0)),
+            scope: RefCell::new(None),
+            token: Arc::new(AtomicU64::new(0)),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.reload();
@@ -235,6 +238,7 @@ impl Controller {
         *self.ivars().settings.borrow_mut() = settings;
         *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
         *self.ivars().problems.borrow_mut() = problems;
+        self.ivars().scope.borrow_mut().take();
         if self.ivars().ui.get().is_some() {
             self.query_changed();
         }
@@ -242,113 +246,94 @@ impl Controller {
 
     /// Keyboard commands from the query field's editor.
     fn handle_command(&self, cmd: Sel) -> bool {
-        if self.ivars().chat.borrow().is_some() {
-            return self.handle_chat_command(cmd);
-        }
+        let scoped = self.ivars().scope.borrow().is_some();
         if cmd == sel!(moveUp:) {
             self.move_selection(-1);
         } else if cmd == sel!(moveDown:) {
             self.move_selection(1);
         } else if cmd == sel!(insertNewline:) {
-            self.run_selected();
-        } else if cmd == sel!(cancelOperation:) {
-            self.hide();
-        } else {
-            return false;
-        }
-        true
-    }
-
-    /// In chat mode: Enter sends, ⌫ on an empty field goes back to the list.
-    fn handle_chat_command(&self, cmd: Sel) -> bool {
-        let empty = self.ui().field.stringValue().length() == 0;
-        if cmd == sel!(insertNewline:) {
-            self.send_reply();
-        } else if cmd == sel!(cancelOperation:) {
-            self.hide();
-        } else if cmd == sel!(deleteBackward:) && empty {
-            self.leave_chat(true);
-        } else if cmd == sel!(moveUp:) || cmd == sel!(moveDown:) {
-            // Nothing to select.
-        } else {
-            return false;
-        }
-        true
-    }
-
-    /// Switch the panel to a conversation of plugin `plugin_id`: an existing
-    /// one (`session`), or a new one starting with `message`.
-    fn enter_chat(&self, plugin_id: &str, session: Option<String>, message: Option<String>) {
-        let Some(plugin) = self.ivars().dispatcher.borrow().plugin(plugin_id) else {
-            return self.action_failed("Open chat", &format!("plugin {plugin_id} isn't loaded"));
-        };
-        self.ivars().dispatcher.borrow().next_generation(); // drop in-flight results
-        self.ivars().items.borrow_mut().clear();
-        self.ivars().selected.set(None);
-        let ui = self.ui();
-        ui.table.reloadData();
-        ui.field.setStringValue(&NSString::from_str(""));
-        ui.set_placeholder(REPLY_PLACEHOLDER);
-
-        // Show the question (or the old conversation's last state) right away.
-        let messages = message.iter().map(|t| ChatMessage { role: Role::User, text: t.clone() }).collect();
-        let state = ChatState { session: session.clone().unwrap_or_default(), messages, busy: true, error: None };
-        ui.show_chat(self.mtm(), &state, true);
-        *self.ivars().chat.borrow_mut() = Some(Chat { plugin: Arc::clone(&plugin), state });
-        self.chat_request(plugin, ChatRequest { session, send: message });
-    }
-
-    fn chat_request(&self, plugin: Arc<dyn Plugin>, req: ChatRequest) {
-        let token = self.ivars().chat_token.fetch_add(1, Ordering::SeqCst) + 1;
-        bridge::chat(plugin, req, Arc::clone(&self.ivars().chat_token), token);
-    }
-
-    /// Enter in chat mode: send the field's text, unless a reply is still coming.
-    fn send_reply(&self) {
-        let ui = self.ui();
-        let text = ui.field.stringValue().to_string().trim().to_string();
-        let mut guard = self.ivars().chat.borrow_mut();
-        let Some(chat) = guard.as_mut() else { return };
-        if text.is_empty() || chat.state.busy || chat.state.session.is_empty() {
-            return;
-        }
-        ui.field.setStringValue(&NSString::from_str(""));
-        chat.state.messages.push(ChatMessage { role: Role::User, text: text.clone() });
-        chat.state.busy = true;
-        ui.show_chat(self.mtm(), &chat.state, true);
-        let req = ChatRequest { session: Some(chat.state.session.clone()), send: Some(text) };
-        let plugin = Arc::clone(&chat.plugin);
-        drop(guard);
-        self.chat_request(plugin, req);
-    }
-
-    /// A chat state (or error) for request `token` arrived.
-    pub fn chat_ready(&self, token: u64, result: Result<ChatState, String>) {
-        if self.ivars().chat_token.load(Ordering::SeqCst) != token {
-            return;
-        }
-        let mut chat = self.ivars().chat.borrow_mut();
-        let Some(chat) = chat.as_mut() else { return };
-        match result {
-            Ok(state) => chat.state = state,
-            Err(e) => {
-                chat.state.busy = false;
-                chat.state.error = Some(e);
+            // A selected row runs; in a scope with no rows, Enter submits the text.
+            if self.ui().table.selectedRow() >= 0 || !scoped {
+                self.run_selected();
+            } else {
+                self.submit();
             }
+        } else if cmd == sel!(cancelOperation:) {
+            self.hide();
+        } else if cmd == sel!(deleteBackward:) && scoped && self.ui().field.stringValue().length() == 0 {
+            self.leave_scope(true);
+        } else {
+            return false;
         }
-        self.ui().show_chat(self.mtm(), &chat.state, self.ivars().shown.get());
+        true
     }
 
-    /// Back to search. With `to_list`, show the plugin's conversation list
-    /// (its bare keyword), so the chat is one Enter away.
-    fn leave_chat(&self, to_list: bool) {
-        let Some(chat) = self.ivars().chat.borrow_mut().take() else { return };
-        self.ivars().chat_token.fetch_add(1, Ordering::SeqCst);
+    /// Ask for a view off the main thread; anything older is dropped.
+    fn request(&self, source: Source) {
+        let token = self.ivars().token.fetch_add(1, Ordering::SeqCst) + 1;
+        let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
+        bridge::view(dispatcher, source, Arc::clone(&self.ivars().token), token, std::time::Duration::ZERO);
+    }
+
+    /// Hand the input to plugin `plugin` under `scope`, optionally submitting `submit`.
+    fn enter(&self, plugin: String, scope: String, submit: Option<String>) {
         let ui = self.ui();
-        ui.leave_chat();
-        ui.set_placeholder(SEARCH_PLACEHOLDER);
-        let keyword = chat.plugin.keyword().filter(|_| to_list).unwrap_or("");
-        ui.field.setStringValue(&NSString::from_str(keyword));
+        ui.field.setStringValue(&NSString::from_str(""));
+        *self.ivars().scope.borrow_mut() = Some(Scope { plugin: plugin.clone(), id: scope.clone() });
+        let (event, text) = match submit {
+            Some(text) => (Event::Submit, text),
+            None => (Event::Query, String::new()),
+        };
+        self.request(Source::Scoped { plugin, scope, event, text });
+    }
+
+    /// Enter in a scope: send the field's text to its plugin.
+    fn submit(&self) {
+        let ui = self.ui();
+        let text = ui.field.stringValue().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some((plugin, scope)) = self.scope_ids() else { return };
+        ui.field.setStringValue(&NSString::from_str(""));
+        self.request(Source::Scoped { plugin, scope, event: Event::Submit, text });
+    }
+
+    fn scope_ids(&self) -> Option<(String, String)> {
+        self.ivars().scope.borrow().as_ref().map(|s| (s.plugin.clone(), s.id.clone()))
+    }
+
+    /// A view for request `token` arrived.
+    pub fn view_ready(&self, token: u64, source: Source, view: View) {
+        if self.ivars().token.load(Ordering::SeqCst) != token {
+            return;
+        }
+        if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scope.borrow_mut().as_mut()) {
+            scope.id = new.clone();
+        }
+        let refresh = bridge::refresh_delay(&view).filter(|_| self.ivars().shown.get());
+        self.set_view(view);
+        if let Some(delay) = refresh {
+            // Same token: any newer request cancels the refresh.
+            let source = match (source.refresh(), self.scope_ids()) {
+                (Source::Scoped { event, text, .. }, Some((plugin, scope))) => {
+                    Source::Scoped { plugin, scope, event, text }
+                }
+                (other, _) => other,
+            };
+            let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
+            bridge::view(dispatcher, source, Arc::clone(&self.ivars().token), token, delay);
+        }
+    }
+
+    /// Back to search. With `to_list`, type the plugin's bare keyword, so
+    /// its list (e.g. of conversations) is one Enter away.
+    fn leave_scope(&self, to_list: bool) {
+        let Some(scope) = self.ivars().scope.borrow_mut().take() else { return };
+        let keyword =
+            self.ivars().dispatcher.borrow().plugin(&scope.plugin).and_then(|p| p.keyword().map(String::from));
+        let text = keyword.filter(|_| to_list).unwrap_or_default();
+        self.ui().field.setStringValue(&NSString::from_str(&text));
         self.query_changed();
     }
 
@@ -410,8 +395,8 @@ impl Controller {
         if self.ivars().ui.get().is_none() {
             return; // Not finished launching yet.
         }
-        // A conversation keeps running while hidden; reopening lists the conversations.
-        self.leave_chat(true);
+        // A scope's plugin keeps working while hidden; reopening shows its list.
+        self.leave_scope(true);
         let ui = self.ui();
         let started = Instant::now();
         self.ivars().shown.set(true);
@@ -433,7 +418,7 @@ impl Controller {
             return;
         }
         self.ivars().command_held.set(false);
-        self.ivars().chat_token.fetch_add(1, Ordering::SeqCst); // stop polling
+        self.ivars().token.fetch_add(1, Ordering::SeqCst); // stop refreshing
         let token = self.ivars().visibility.get() + 1;
         self.ivars().visibility.set(token);
         ui.dismiss(move || {
@@ -446,42 +431,37 @@ impl Controller {
     }
 
     fn query_changed(&self) {
-        if self.ivars().chat.borrow().is_some() {
-            return; // typing a reply
-        }
         let text = self.ui().field.stringValue().to_string();
-        let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
+        if let Some((plugin, scope)) = self.scope_ids() {
+            return self.request(Source::Scoped { plugin, scope, event: Event::Query, text });
+        }
         if text.trim().is_empty() {
-            dispatcher.next_generation(); // drop in-flight results
+            self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
             let problems = self.ivars().problems.borrow().clone();
-            self.set_items(problems);
+            self.set_view(View::list(problems));
             return;
         }
-        bridge::search(dispatcher, text);
+        self.request(Source::Search(text));
     }
 
-    /// Called on the main thread with results for `generation`.
-    pub fn results_ready(&self, dispatcher: &Arc<Dispatcher>, generation: u64, items: Vec<Item>) {
-        let current = Arc::ptr_eq(dispatcher, &self.ivars().dispatcher.borrow());
-        if current && dispatcher.is_current(generation) {
-            self.set_items(items);
-        }
-    }
-
-    fn set_items(&self, items: Vec<Item>) {
+    fn set_view(&self, view: View) {
         let ui = self.ui();
+        let items = view.items().to_vec();
         let n = items.len();
         let was_empty = self.ivars().items.borrow().is_empty();
         *self.ivars().items.borrow_mut() = items;
         self.ivars().selected.set(None);
         ui.table.reloadData();
-        ui.fit_rows(n, self.ivars().shown.get());
-        if n > 0 {
+        ui.set_placeholder(view.placeholder.as_deref().unwrap_or(PLACEHOLDER));
+        ui.show_view(self.mtm(), &view, self.ivars().shown.get());
+        // In a scope, rows wait for the arrows, so Enter still submits.
+        if n > 0 && self.ivars().scope.borrow().is_none() {
             self.select_row(0);
-            if was_empty && self.ivars().shown.get() {
-                ui.cascade_rows();
-            }
         }
+        if n > 0 && was_empty && self.ivars().shown.get() {
+            ui.cascade_rows();
+        }
+        *self.ivars().view.borrow_mut() = view;
     }
 
     fn select_row(&self, row: usize) {
@@ -511,8 +491,8 @@ impl Controller {
 
     pub fn run_row(&self, row: usize) {
         let Some(item) = self.ivars().items.borrow().get(row).cloned() else { return };
-        if let Action::Chat { plugin, session, message } = item.action {
-            self.enter_chat(&plugin, session, message);
+        if let Action::Enter { plugin, scope, submit } = item.action {
+            self.enter(plugin, scope, submit);
         } else if item.action != Action::Nothing {
             self.hide();
             let verb = crate::panel::verb(&item).unwrap_or("Run");
@@ -522,12 +502,12 @@ impl Controller {
 
     /// A background action failed: reopen the panel with the reason.
     pub fn action_failed(&self, what: &str, detail: &str) {
-        self.leave_chat(false);
+        self.ivars().scope.borrow_mut().take();
         if !self.ivars().shown.get() {
             self.show();
         }
-        self.ivars().dispatcher.borrow().next_generation(); // drop in-flight results
-        self.set_items(vec![Item::error(format!("{what} failed"), detail)]);
+        self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
+        self.set_view(View::error(format!("{what} failed"), detail));
     }
 
     /// ⌘A: select the whole query, wherever focus is.
@@ -580,8 +560,8 @@ impl Controller {
                 for it in c.ivars().items.borrow().iter() {
                     eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.icon, it.action);
                 }
-                if let Ok(secs) = std::env::var("BARKLEY_SMOKE_CHAT") {
-                    return c.smoke_chat(secs.parse().unwrap_or(10.0));
+                if let Ok(secs) = std::env::var("BARKLEY_SMOKE_ENTER") {
+                    return c.smoke_enter(secs.parse().unwrap_or(10.0));
                 }
                 c.move_selection(1);
                 eprintln!("smoke: after down, selected={}", ui.table.selectedRow());
@@ -604,12 +584,12 @@ impl Controller {
 
 #[cfg(debug_assertions)]
 impl Controller {
-    /// Debug-only: with `BARKLEY_SMOKE_CHAT=<seconds>`, open the first row if
-    /// it is a chat, wait, then log the conversation (and snapshot) and exit.
-    fn smoke_chat(&self, secs: f64) {
+    /// Debug-only: with `BARKLEY_SMOKE_ENTER=<seconds>`, run the first row if
+    /// it enters a scope, wait, then log the view (and snapshot) and exit.
+    fn smoke_enter(&self, secs: f64) {
         let first = self.ivars().items.borrow().first().cloned();
-        if !matches!(first.map(|i| i.action), Some(Action::Chat { .. })) {
-            eprintln!("smoke: first row isn't a chat");
+        if !matches!(first.map(|i| i.action), Some(Action::Enter { .. })) {
+            eprintln!("smoke: first row doesn't enter a scope");
             std::process::exit(1);
         }
         self.run_row(0);
@@ -617,28 +597,87 @@ impl Controller {
             with(|c| {
                 let ui = c.ui();
                 let f = ui.panel.frame();
+                let scope = c.scope_ids().map(|(p, s)| format!("{p}/{s}"));
                 eprintln!(
-                    "smoke: chat={} window=({:.0},{:.0} {:.0}x{:.0})",
-                    ui.in_chat(),
-                    f.origin.x,
-                    f.origin.y,
-                    f.size.width,
-                    f.size.height
+                    "smoke: scope={scope:?} window=({:.0},{:.0} {:.0}x{:.0})",
+                    f.origin.x, f.origin.y, f.size.width, f.size.height
                 );
-                if let Some(chat) = c.ivars().chat.borrow().as_ref() {
-                    let s = &chat.state;
-                    eprintln!("smoke:   session={} busy={} error={:?}", s.session, s.busy, s.error);
-                    for m in &s.messages {
-                        eprintln!("smoke:   {:?}: {}", m.role, m.text.replace('\n', " / "));
+                let view = c.ivars().view.borrow();
+                eprintln!(
+                    "smoke:   busy={} refresh={:?} placeholder={:?}",
+                    view.busy, view.refresh_ms, view.placeholder
+                );
+                for (region, node) in [("above", &view.above), ("below", &view.below)] {
+                    if let Some(node) = node {
+                        eprintln!("smoke:   {region}: {}", describe(node).replace('\n', " / "));
                     }
                 }
+                drop(view);
                 if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
                     ui.snapshot(&path);
+                }
+                if std::env::var_os("BARKLEY_SMOKE_REOPEN").is_some() {
+                    return c.smoke_reopen();
                 }
                 std::process::exit(0);
             });
         });
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+    }
+
+    /// Debug-only (`BARKLEY_SMOKE_REOPEN=1` after `BARKLEY_SMOKE_ENTER`): hide and
+    /// reopen the panel, as you would to get back later, then log the rows it shows.
+    fn smoke_reopen(&self) {
+        self.hide();
+        self.show();
+        let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            with(|c| {
+                let ui = c.ui();
+                eprintln!("smoke: reopened, field={:?} scope={:?}", ui.field.stringValue().to_string(), c.scope_ids());
+                for it in c.ivars().items.borrow().iter() {
+                    eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.tag, it.action);
+                }
+                if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
+                    ui.snapshot(&path.replace(".png", "-reopened.png"));
+                }
+                if std::env::var_os("BARKLEY_SMOKE_REOPEN_ENTER").is_some() {
+                    c.run_row(0);
+                    let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                        with(|c| {
+                            let view = c.ivars().view.borrow();
+                            eprintln!("smoke: back in scope={:?}", c.scope_ids());
+                            if let Some(node) = &view.above {
+                                eprintln!("smoke:   above: {}", describe(node).replace('\n', " / "));
+                            }
+                        });
+                        std::process::exit(0);
+                    });
+                    unsafe {
+                        objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &block)
+                    };
+                    return;
+                }
+                std::process::exit(0);
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &block) };
+    }
+}
+
+/// Debug: a node tree as one line of text.
+#[cfg(debug_assertions)]
+fn describe(node: &barkley_core::Node) -> String {
+    use barkley_core::Node;
+    match node {
+        Node::List(items) => format!("list[{}]", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", ")),
+        Node::Column { children, .. } => {
+            format!("column[{}]", children.iter().map(describe).collect::<Vec<_>>().join(" | "))
+        }
+        Node::Text { text, style, .. } => format!("text({style:?}: {text})"),
+        Node::Bubble { child, .. } => format!("bubble({})", describe(child)),
+        Node::Spinner { label } => format!("spinner({})", label.as_deref().unwrap_or("")),
+        Node::Divider => "divider".into(),
+        Node::Unknown => "unknown".into(),
     }
 }
 
@@ -705,10 +744,6 @@ pub fn hover(window_point: objc2_foundation::NSPoint) {
     with(|c| c.hover(window_point));
 }
 
-pub fn chat_ready(token: u64, result: Result<ChatState, String>) {
-    with(|c| c.chat_ready(token, result));
-}
-
-pub fn results_ready(dispatcher: &Arc<Dispatcher>, generation: u64, items: Vec<Item>) {
-    with(|c| c.results_ready(dispatcher, generation, items));
+pub fn view_ready(token: u64, source: Source, view: View) {
+    with(|c| c.view_ready(token, source, view));
 }

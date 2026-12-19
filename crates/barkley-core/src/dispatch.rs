@@ -1,9 +1,8 @@
 use std::cmp::Reverse;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::matcher::Matcher;
-use crate::plugin::{Item, Plugin, Query};
+use crate::plugin::{Event, Item, Node, Plugin, Query, View, ViewRequest};
 
 pub const MAX_RESULTS: usize = 9;
 
@@ -11,12 +10,11 @@ pub const MAX_RESULTS: usize = 9;
 #[derive(Default)]
 pub struct Dispatcher {
     plugins: Vec<Arc<dyn Plugin>>,
-    generation: AtomicU64,
 }
 
 impl Dispatcher {
     pub fn new(plugins: Vec<Arc<dyn Plugin>>) -> Self {
-        Self { plugins, generation: AtomicU64::new(0) }
+        Self { plugins }
     }
 
     pub fn plugins(&self) -> &[Arc<dyn Plugin>] {
@@ -27,19 +25,11 @@ impl Dispatcher {
         self.plugins.iter().find(|p| p.id() == id).cloned()
     }
 
-    /// Start a new query generation. Results from older generations are stale.
-    pub fn next_generation(&self) -> u64 {
-        self.generation.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    pub fn is_current(&self, generation: u64) -> bool {
-        self.generation.load(Ordering::SeqCst) == generation
-    }
-
-    pub fn search(&self, raw: &str) -> Vec<Item> {
+    /// The view for what's typed in the search field.
+    pub fn search(&self, raw: &str) -> View {
         let q = Query::parse(raw);
         if q.text().is_empty() {
-            return Vec::new();
+            return View::default();
         }
 
         // A bare keyword ("audio", no trailing space) already selects its plugin.
@@ -55,34 +45,74 @@ impl Dispatcher {
             None => Vec::new(),
         };
 
-        let (mut items, needle) = if !keyworded.is_empty() {
-            (run_parallel(&keyworded, &q), q.args.as_str())
+        let (mut view, needle) = if !keyworded.is_empty() {
+            (merge(run_parallel(&keyworded, &ViewRequest::query(&q.args))), q.args.as_str())
         } else {
+            let req = ViewRequest::query(q.text());
             let general: Vec<_> =
                 self.plugins.iter().filter(|p| p.keyword().is_none() && !p.is_fallback()).cloned().collect();
-            let mut items = run_parallel(&general, &q);
-            if items.is_empty() {
+            let mut view = merge(run_parallel(&general, &req));
+            if view.is_empty() {
                 let fallbacks: Vec<_> = self.plugins.iter().filter(|p| p.is_fallback()).cloned().collect();
-                items = run_parallel(&fallbacks, &q);
+                view = merge(run_parallel(&fallbacks, &req));
             }
-            (items, q.text())
+            (view, q.text())
         };
 
-        rank(&mut items, needle);
-        items.truncate(MAX_RESULTS);
-        items
+        if let Some(items) = view.items_mut() {
+            rank(items, needle);
+            items.truncate(MAX_RESULTS);
+        }
+        view
+    }
+
+    /// The view of plugin `plugin_id` for input that belongs to its `scope`.
+    pub fn scoped(&self, plugin_id: &str, scope: &str, event: Event, text: &str) -> View {
+        let Some(plugin) = self.plugin(plugin_id) else {
+            return View::error("Plugin isn't loaded", plugin_id);
+        };
+        let mut view = plugin.view(&ViewRequest { query: text.to_string(), scope: Some(scope.to_string()), event });
+        if let Some(items) = view.items_mut() {
+            rank(items, text);
+        }
+        view
     }
 }
 
-fn run_parallel(plugins: &[Arc<dyn Plugin>], q: &Query) -> Vec<Item> {
+fn run_parallel(plugins: &[Arc<dyn Plugin>], req: &ViewRequest) -> Vec<View> {
     match plugins {
         [] => Vec::new(),
-        [only] => only.query(q),
+        [only] => vec![only.view(req)],
         many => std::thread::scope(|s| {
-            let handles: Vec<_> = many.iter().map(|p| s.spawn(move || p.query(q))).collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            let handles: Vec<_> = many.iter().map(|p| s.spawn(move || p.view(req))).collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
         }),
     }
+}
+
+/// One plugin's view as is; several: their rows in one list, plus the first
+/// non-list content (other regions can't be shared).
+fn merge(mut views: Vec<View>) -> View {
+    if views.len() <= 1 {
+        return views.pop().unwrap_or_default();
+    }
+    let mut merged = View::default();
+    let mut items = Vec::new();
+    for view in views {
+        let list = matches!(view.below, None | Some(Node::List(_)));
+        if merged.above.is_none() {
+            merged.above = view.above.clone();
+        }
+        if list {
+            items.extend(view.into_items());
+        } else if merged.below.is_none() {
+            merged.below = view.below;
+        }
+    }
+    if merged.below.is_none() && !items.is_empty() {
+        merged.below = Some(Node::List(items));
+    }
+    merged
 }
 
 /// Sort by plugin score desc; ties broken by fuzzy match of the title against
@@ -117,8 +147,19 @@ mod tests {
         fn is_fallback(&self) -> bool {
             self.fallback
         }
-        fn query(&self, _q: &Query) -> Vec<Item> {
-            self.items.iter().map(|(t, s)| Item::new(*t, self.id, Action::Nothing).with_score(*s)).collect()
+        fn view(&self, req: &ViewRequest) -> View {
+            if self.id == "chat" {
+                return View {
+                    above: Some(Node::Text {
+                        text: format!("{:?} {:?} {}", req.event, req.scope, req.query),
+                        style: Default::default(),
+                        align: Default::default(),
+                        markdown: false,
+                    }),
+                    ..View::default()
+                };
+            }
+            View::list(self.items.iter().map(|(t, s)| Item::new(*t, self.id, Action::Nothing).with_score(*s)).collect())
         }
     }
 
@@ -131,8 +172,8 @@ mod tests {
         Arc::new(Fixed { id, keyword, fallback, items })
     }
 
-    fn titles(items: &[Item]) -> Vec<&str> {
-        items.iter().map(|i| i.title.as_str()).collect()
+    fn titles(view: &View) -> Vec<&str> {
+        view.items().iter().map(|i| i.title.as_str()).collect()
     }
 
     #[test]
@@ -194,22 +235,38 @@ mod tests {
     fn caps_results() {
         let many: Vec<_> = (0..20).map(|i| ("x", i)).collect();
         let d = Dispatcher::new(vec![p("a", None, false, many)]);
-        assert_eq!(d.search("q").len(), MAX_RESULTS);
+        assert_eq!(d.search("q").items().len(), MAX_RESULTS);
     }
 
     #[test]
     fn empty_query_returns_nothing() {
         let d = Dispatcher::new(vec![p("fb", None, true, vec![("fallback", 1)])]);
         assert!(d.search("   ").is_empty());
+        assert!(d.search("   ").items().is_empty());
     }
 
     #[test]
-    fn generations_invalidate_older_queries() {
-        let d = Dispatcher::default();
-        let g1 = d.next_generation();
-        assert!(d.is_current(g1));
-        let g2 = d.next_generation();
-        assert!(!d.is_current(g1));
-        assert!(d.is_current(g2));
+    fn shared_keyword_merges_lists() {
+        let d = Dispatcher::new(vec![
+            p("a", Some("g"), false, vec![("low", 1)]),
+            p("b", Some("g"), false, vec![("high", 9)]),
+        ]);
+        assert_eq!(titles(&d.search("g x")), ["high", "low"]);
+    }
+
+    #[test]
+    fn keyword_plugin_view_passes_through() {
+        let d = Dispatcher::new(vec![p("chat", Some("cl"), false, vec![])]);
+        let v = d.search("cl hello");
+        assert!(matches!(&v.above, Some(Node::Text { text, .. }) if text == "Query None hello"), "{v:?}");
+        assert!(!v.is_empty());
+    }
+
+    #[test]
+    fn scoped_requests_reach_the_plugin() {
+        let d = Dispatcher::new(vec![p("chat", Some("cl"), false, vec![])]);
+        let v = d.scoped("chat", "c1", Event::Submit, "hi");
+        assert!(matches!(&v.above, Some(Node::Text { text, .. }) if text == "Submit Some(\"c1\") hi"), "{v:?}");
+        assert!(d.scoped("missing", "c1", Event::Query, "").items()[0].is_error);
     }
 }

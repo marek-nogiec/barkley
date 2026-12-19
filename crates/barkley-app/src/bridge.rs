@@ -1,49 +1,62 @@
-//! Runs a query off the main thread and hops the results back to it.
-//! Each query gets a generation id; results for older generations are dropped.
-//! Chat requests work the same way, with their own counter.
+//! Asks plugins for views off the main thread and hops the answers back to it.
+//! Every request carries a token; once the controller's counter moves past it
+//! (new keystroke, hide, scope change, reload) its answer is dropped and its
+//! refresh loop stops.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use barkley_core::{ChatRequest, Dispatcher, Plugin};
+use barkley_core::{Dispatcher, Event, View};
 use dispatch2::DispatchQueue;
 
-pub fn search(dispatcher: Arc<Dispatcher>, text: String) {
-    let generation = dispatcher.next_generation();
+/// What produced a view, so it can be asked for again.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// The search field, routed by keyword or to every plugin.
+    Search(String),
+    /// Input that belongs to a plugin's scope.
+    Scoped { plugin: String, scope: String, event: Event, text: String },
+}
+
+impl Source {
+    /// The same request as a refresh (never repeats a submit).
+    pub fn refresh(&self) -> Self {
+        match self {
+            Source::Search(t) => Source::Search(t.clone()),
+            Source::Scoped { plugin, scope, text, .. } => Source::Scoped {
+                plugin: plugin.clone(),
+                scope: scope.clone(),
+                event: Event::Refresh,
+                text: text.clone(),
+            },
+        }
+    }
+}
+
+/// Fetch the view for `source` after `delay`, unless `token` went stale.
+pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>, token: u64, delay: Duration) {
     std::thread::spawn(move || {
-        if !dispatcher.is_current(generation) {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if current.load(Ordering::SeqCst) != token {
             return;
         }
-        let items = dispatcher.search(&text);
-        DispatchQueue::main().exec_async(move || {
-            crate::controller::results_ready(&dispatcher, generation, items);
-        });
-    });
-}
-
-/// Send `req` to a chat plugin off the main thread, then keep polling while
-/// the reply is being written. Each state goes to the main thread tagged with
-/// `token`; the loop stops once `current` moves past it (new message, chat left).
-pub fn chat(plugin: Arc<dyn Plugin>, req: ChatRequest, current: Arc<AtomicU64>, token: u64) {
-    std::thread::spawn(move || {
-        let mut session = req.session.clone();
-        let mut next = Some(req);
-        while current.load(Ordering::SeqCst) == token {
-            let req = next.take().unwrap_or_else(|| ChatRequest { session: session.clone(), send: None });
-            let result = plugin.chat(req);
-            let busy = matches!(&result, Ok(s) if s.busy && s.error.is_none());
-            if let Ok(s) = &result {
-                session = Some(s.session.clone());
-            }
-            DispatchQueue::main().exec_async(move || crate::controller::chat_ready(token, result));
-            if !busy {
-                return;
-            }
-            std::thread::sleep(POLL);
+        let view = match &source {
+            Source::Search(text) => dispatcher.search(text),
+            Source::Scoped { plugin, scope, event, text } => dispatcher.scoped(plugin, scope, *event, text),
+        };
+        if current.load(Ordering::SeqCst) != token {
+            return;
         }
+        DispatchQueue::main().exec_async(move || crate::controller::view_ready(token, source, view));
     });
 }
 
-/// How often a busy chat is polled; also how smooth streaming looks.
-const POLL: Duration = Duration::from_millis(120);
+/// Upper bound on how fast a plugin can make the panel refresh.
+pub const MIN_REFRESH: Duration = Duration::from_millis(50);
+
+pub fn refresh_delay(view: &View) -> Option<Duration> {
+    view.refresh_ms.map(|ms| Duration::from_millis(ms).max(MIN_REFRESH))
+}

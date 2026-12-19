@@ -21,7 +21,7 @@ global-hotkey = "0.8"
 [dependencies.objc2-foundation]
 version = "0.3"
 default-features = false
-features = ["std", "block2", "NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSNotification", "NSIndexSet", "NSTimer", "NSDate", "NSURL", "NSObject", "NSRange", "NSData", "NSPathUtilities", "NSDistributedNotificationCenter", "NSError"]
+features = ["std", "block2", "NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSNotification", "NSIndexSet", "NSTimer", "NSDate", "NSURL", "NSObject", "NSRange", "NSData", "NSPathUtilities", "NSDistributedNotificationCenter", "NSError", "NSAttributedString"]
 
 [dependencies.objc2-service-management]
 version = "0.3"
@@ -43,5 +43,5 @@ features = [
     "NSScrollView", "NSClipView", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSFontDescriptor", "NSImage", "NSImageView",
     "NSImageCell", "NSGlassEffectView", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility",
     "NSPasteboard", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSMenu", "NSMenuItem",
-    "NSGraphics", "NSParagraphStyle", "NSUserInterfaceLayout", "NSBezierPath", "NSBox", "NSProgressIndicator", "NSBitmapImageRep", "NSImageRep", "NSTableHeaderView", "NSUserInterfaceItemIdentification",
+    "NSGraphics", "NSParagraphStyle", "NSUserInterfaceLayout", "NSBezierPath", "NSBox", "NSProgressIndicator", "NSAttributedString", "NSBitmapImageRep", "NSImageRep", "NSTableHeaderView", "NSUserInterfaceItemIdentification",
 ]

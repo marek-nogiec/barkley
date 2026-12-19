@@ -11,57 +11,58 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use barkley_plugin::{ChatMessage, ChatState, Item, Role};
+use barkley_plugin::{Align, Event, Item, Node, TextStyle, View};
 use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent};
 use claude_codes::{ClaudeInput, ClaudeOutput, SyncClient};
 
 const SYSTEM_PROMPT: &str = "You are Claude, answering in Barkley, a small macOS launcher panel. \
-Answers are shown as plain text, not rendered Markdown: be concise, use short paragraphs and \
-simple dash lists, and avoid tables, headings and bold.";
+Be concise: short paragraphs and simple dash lists. Inline **bold**, *italic* and `code` render; \
+headings, tables and code blocks don't, so avoid them.";
 
 const ICON: &str = "bubble.left.and.text.bubble.right";
+/// The scope of a conversation that doesn't exist yet; the first submit creates it.
+const NEW: &str = "new";
+/// How often the panel asks again while a reply is being written.
+const REFRESH_MS: u64 = 120;
 
 fn main() {
     let convs: Mutex<Vec<Arc<Conv>>> = Mutex::new(Vec::new());
     let next_id = std::cell::Cell::new(1u64);
-    barkley_plugin::run_chat(
-        |query| list(&lock(&convs), query),
-        |req| {
-            let mut convs = lock(&convs);
-            match req.session {
-                None => {
-                    let id = format!("c{}-{}", std::process::id(), next_id.replace(next_id.get() + 1));
-                    let conv = Conv::start(id);
-                    if let Some(text) = req.send {
-                        conv.send(text);
-                    }
-                    let state = conv.state();
-                    convs.push(conv);
-                    state
-                }
-                Some(id) => match convs.iter().find(|c| c.id == id) {
-                    Some(conv) => {
-                        if let Some(text) = req.send {
-                            conv.send(text);
-                        }
-                        conv.state()
-                    }
-                    None => ChatState {
-                        session: id,
-                        error: Some("This conversation has ended. Start a new one with cl.".into()),
-                        ..ChatState::default()
-                    },
-                },
+    barkley_plugin::run_view(|req| {
+        let mut convs = lock(&convs);
+        let Some(scope) = req.scope.as_deref() else { return View::list(list(&convs, &req.query)) };
+        let text = req.query.trim();
+        let submit = req.event == Event::Submit && !text.is_empty();
+        if scope == NEW {
+            if !submit {
+                return View::default().placeholder("Ask Claude…");
             }
-        },
-    );
+            let id = format!("c{}-{}", std::process::id(), next_id.replace(next_id.get() + 1));
+            let conv = Conv::start(id.clone());
+            conv.send(text.to_string());
+            convs.push(Arc::clone(&conv));
+            return conv.view().scope(id);
+        }
+        match convs.iter().find(|c| c.id == scope) {
+            Some(conv) => {
+                if submit {
+                    conv.send(text.to_string());
+                }
+                conv.view()
+            }
+            None => View::default()
+                .above(Node::styled("This conversation has ended. Start a new one with cl.", TextStyle::Error)),
+        }
+    });
 }
 
 /// `cl` alone: the conversations, newest first. `cl <text>`: a row that starts one.
 fn list(convs: &[Arc<Conv>], query: &str) -> Vec<Item> {
     let query = query.trim();
     if !query.is_empty() {
-        return vec![Item::new(query).subtitle("Ask Claude").symbol("sparkle").verb("Ask").new_chat(query)];
+        return vec![
+            Item::new(query).subtitle("Ask Claude").symbol("sparkle").verb("Ask").enter_and_submit(NEW, query),
+        ];
     }
     if convs.is_empty() {
         return vec![Item::new("Ask Claude").subtitle("Type cl and your question").symbol("sparkle")];
@@ -81,9 +82,21 @@ struct Conv {
     queue: Sender<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Message {
+    role: Role,
+    text: String,
+}
+
 #[derive(Default)]
 struct Transcript {
-    messages: Vec<ChatMessage>,
+    messages: Vec<Message>,
     /// Messages sent but not answered yet.
     pending: usize,
     error: Option<String>,
@@ -114,7 +127,7 @@ impl Conv {
         if s.error.is_some() {
             return; // the worker is gone
         }
-        s.messages.push(ChatMessage { role: Role::User, text: text.clone() });
+        s.messages.push(Message { role: Role::User, text: text.clone() });
         s.pending += 1;
         drop(s);
         let _ = self.queue.send(text);
@@ -122,7 +135,7 @@ impl Conv {
 
     /// One question → one answer, streamed into the last message.
     fn turn(&self, client: &mut SyncClient, text: String) -> Result<(), String> {
-        lock(&self.state).messages.push(ChatMessage { role: Role::Assistant, text: String::new() });
+        lock(&self.state).messages.push(Message { role: Role::Assistant, text: String::new() });
         let stream = client.query_stream(ClaudeInput::user_message_without_session(text)).map_err(|e| e.to_string())?;
         let mut done = false;
         for out in stream {
@@ -183,14 +196,27 @@ impl Conv {
         s.error = Some(error);
     }
 
-    fn state(&self) -> ChatState {
+    /// The conversation above the input: your messages as bubbles, replies as text.
+    fn view(&self) -> View {
         let s = lock(&self.state);
-        ChatState {
-            session: self.id.clone(),
-            messages: s.messages.clone(),
-            busy: s.pending > 0,
-            error: s.error.clone(),
+        let mut nodes: Vec<Node> = s
+            .messages
+            .iter()
+            .filter(|m| !m.text.is_empty())
+            .map(|m| match m.role {
+                Role::User => Node::bubble(Node::text(&m.text), Align::Trailing),
+                Role::Assistant => Node::markdown(m.text.trim_end()),
+            })
+            .collect();
+        let busy = s.pending > 0 && s.error.is_none();
+        let waiting = s.messages.last().is_none_or(|m| m.role == Role::User || m.text.is_empty());
+        if let Some(e) = &s.error {
+            nodes.push(Node::styled(e, TextStyle::Error));
+        } else if busy && waiting {
+            nodes.push(Node::spinner(Some("Thinking…")));
         }
+        let view = View::default().above(Node::column(nodes)).placeholder("Reply…").busy(busy);
+        if busy { view.refresh_ms(REFRESH_MS) } else { view }
     }
 
     fn row(&self) -> Item {
@@ -204,12 +230,13 @@ impl Conv {
         };
         let item = Item::new(one_line(title)).subtitle(one_line(&subtitle)).symbol(ICON).verb("Open");
         let item = if s.pending > 0 { item.tag("Writing…") } else { item };
-        item.open_chat(&self.id)
+        item.enter(&self.id)
     }
 }
 
+/// Text squeezed onto one row: whitespace collapsed, inline markup removed.
 fn one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    s.replace("**", "").replace(['*', '`'], "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Start `claude` for one conversation. Also returns its last stderr line, for errors.
@@ -284,7 +311,7 @@ mod tests {
     fn conv(id: &str, messages: &[(Role, &str)], pending: usize) -> Arc<Conv> {
         let (queue, _rx) = mpsc::channel();
         let transcript = Transcript {
-            messages: messages.iter().map(|(role, t)| ChatMessage { role: *role, text: t.to_string() }).collect(),
+            messages: messages.iter().map(|(role, t)| Message { role: *role, text: t.to_string() }).collect(),
             pending,
             error: None,
         };
@@ -298,18 +325,18 @@ mod tests {
         assert_eq!(items[0].title, "why is the sky blue");
         assert_eq!(
             items[0].action,
-            Some(barkley_plugin::Action::Chat { session: None, message: Some("why is the sky blue".into()) })
+            Some(barkley_plugin::Action::Enter { scope: NEW.into(), submit: Some("why is the sky blue".into()) })
         );
     }
 
     #[test]
     fn bare_keyword_lists_conversations_newest_first() {
-        let a = conv("a", &[(Role::User, "first q"), (Role::Assistant, "\nanswer one\nmore")], 0);
+        let a = conv("a", &[(Role::User, "first q"), (Role::Assistant, "\n**answer** `one`\nmore")], 0);
         let b = conv("b", &[(Role::User, "second\nq")], 1);
         let items = list(&[a, b], "");
         let rows: Vec<_> = items.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.tag.as_deref())).collect();
         assert_eq!(rows, [("second q", "", Some("Writing…")), ("first q", "answer one", None)]);
-        assert_eq!(items[1].action, Some(barkley_plugin::Action::Chat { session: Some("a".into()), message: None }));
+        assert_eq!(items[1].action, Some(barkley_plugin::Action::Enter { scope: "a".into(), submit: None }));
     }
 
     #[test]
@@ -320,11 +347,27 @@ mod tests {
     }
 
     #[test]
-    fn send_records_the_message_and_marks_busy() {
+    fn sending_shows_the_question_and_a_spinner() {
         let c = conv("x", &[], 0);
         c.send("hi".into());
-        let s = c.state();
-        assert!(s.busy);
-        assert_eq!(s.messages, [ChatMessage { role: Role::User, text: "hi".into() }]);
+        let v = c.view();
+        assert!(v.busy);
+        assert_eq!(v.refresh_ms, Some(REFRESH_MS));
+        assert_eq!(
+            v.above,
+            Some(Node::column(vec![Node::bubble(Node::text("hi"), Align::Trailing), Node::spinner(Some("Thinking…"))]))
+        );
+    }
+
+    #[test]
+    fn finished_reply_stops_refreshing() {
+        let c = conv("x", &[(Role::User, "q"), (Role::Assistant, "**a**\n")], 0);
+        let v = c.view();
+        assert!(!v.busy);
+        assert_eq!(v.refresh_ms, None);
+        assert_eq!(
+            v.above,
+            Some(Node::column(vec![Node::bubble(Node::text("q"), Align::Trailing), Node::markdown("**a**")]))
+        );
     }
 }

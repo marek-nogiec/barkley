@@ -34,12 +34,12 @@ pub enum Action {
         cmd: String,
         args: Vec<String>,
     },
-    /// Open the chat view, talking to plugin `plugin` (its id). Without
-    /// `session`, start a new conversation with `message`.
-    Chat {
+    /// Hand the input to plugin `plugin` (its id) under `scope`; with
+    /// `submit`, send that text straight away.
+    Enter {
         plugin: String,
-        session: Option<String>,
-        message: Option<String>,
+        scope: String,
+        submit: Option<String>,
     },
     Nothing,
 }
@@ -108,14 +108,95 @@ pub trait Plugin: Send + Sync {
     fn is_fallback(&self) -> bool {
         false
     }
-    fn query(&self, q: &Query) -> Vec<Item>;
-    /// Chat view request; see `barkley_plugin::ChatRequest`. Must return quickly.
-    fn chat(&self, _req: ChatRequest) -> Result<ChatState, String> {
-        Err(format!("{} has no chat", self.id()))
+    /// Answer one request with a view. Must return quickly; slow work goes in
+    /// the background and shows up through `refresh_ms`.
+    fn view(&self, req: &ViewRequest) -> View;
+
+    /// The rows for a search, with the keyword stripped when it routed here.
+    fn query(&self, q: &Query) -> Vec<Item> {
+        let arg = if q.keyword.is_some() && q.keyword.as_deref() == self.keyword() { &q.args } else { q.text() };
+        self.view(&ViewRequest::query(arg)).into_items()
     }
 }
 
-pub use barkley_plugin::{ChatMessage, ChatRequest, ChatState, Role};
+pub use barkley_plugin::{Align, Event, TextStyle};
+
+/// What the app asks a plugin: the input text, the scope it belongs to, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewRequest {
+    pub query: String,
+    pub scope: Option<String>,
+    pub event: Event,
+}
+
+impl ViewRequest {
+    pub fn query(text: &str) -> Self {
+        Self { query: text.to_string(), ..Self::default() }
+    }
+}
+
+/// Everything around the input; see `barkley_plugin::View`. Icons are resolved
+/// and actions know their plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct View {
+    pub above: Option<Node>,
+    pub below: Option<Node>,
+    pub placeholder: Option<String>,
+    pub refresh_ms: Option<u64>,
+    pub busy: bool,
+    pub scope: Option<String>,
+}
+
+/// One element; see `barkley_plugin::Node`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    List(Vec<Item>),
+    Column { children: Vec<Node>, gap: u32 },
+    Text { text: String, style: TextStyle, align: Align, markdown: bool },
+    Bubble { child: Box<Node>, align: Align },
+    Spinner { label: Option<String> },
+    Divider,
+    Unknown,
+}
+
+impl View {
+    pub fn list(items: Vec<Item>) -> Self {
+        Self { below: Some(Node::List(items)), ..Self::default() }
+    }
+
+    pub fn error(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::list(vec![Item::error(title, detail)])
+    }
+
+    /// The selectable rows: a list that is the whole `below` region.
+    pub fn items(&self) -> &[Item] {
+        match &self.below {
+            Some(Node::List(items)) => items,
+            _ => &[],
+        }
+    }
+
+    pub fn items_mut(&mut self) -> Option<&mut Vec<Item>> {
+        match &mut self.below {
+            Some(Node::List(items)) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn into_items(self) -> Vec<Item> {
+        match self.below {
+            Some(Node::List(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Nothing to show (so fallbacks may run).
+    pub fn is_empty(&self) -> bool {
+        self.above.is_none()
+            && self.items().is_empty()
+            && !matches!(self.below, Some(ref n) if !matches!(n, Node::List(_)))
+    }
+}
 
 #[cfg(test)]
 mod tests {
