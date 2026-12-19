@@ -249,10 +249,14 @@ fn convert_node(n: proto::Node, dir: &Path, plugin: &str) -> Node {
         proto::Node::Column { children, gap } => {
             Node::Column { children: children.into_iter().map(|c| convert_node(c, dir, plugin)).collect(), gap }
         }
-        proto::Node::Text { text, style, align, markdown } => Node::Text { text, style, align, markdown },
+        proto::Node::Text { text, style, align, markdown, selectable } => {
+            Node::Text { text, style, align, markdown, selectable }
+        }
+        proto::Node::Code { text, selectable } => Node::Code { text, selectable },
         proto::Node::Bubble { child, align } => {
             Node::Bubble { child: Box::new(convert_node(*child, dir, plugin)), align }
         }
+        proto::Node::Quote { child } => Node::Quote { child: Box::new(convert_node(*child, dir, plugin)) },
         proto::Node::Spinner { label } => Node::Spinner { label },
         proto::Node::Divider => Node::Divider,
         proto::Node::Unknown => Node::Unknown,
@@ -515,7 +519,8 @@ done
                 text: "got it".into(),
                 style: Default::default(),
                 align: Default::default(),
-                markdown: false
+                markdown: false,
+                selectable: false
             })
         );
         assert_eq!((view.busy, view.refresh_ms), (true, Some(50)));

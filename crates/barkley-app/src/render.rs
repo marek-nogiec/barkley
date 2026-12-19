@@ -2,7 +2,7 @@
 //! nothing about what the elements mean; the panel only asks a [`Region`] for
 //! its height and places it above or below the input.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use barkley_core::{Align, Node, TextStyle};
 use objc2::rc::Retained;
@@ -26,6 +26,15 @@ const SECONDARY: f64 = 13.0;
 /// Insets inside a bubble.
 const BUBBLE_X: f64 = 12.0;
 const BUBBLE_Y: f64 = 7.0;
+/// Code blocks: font size and insets.
+const CODE: f64 = 13.0;
+const CODE_X: f64 = 10.0;
+const CODE_Y: f64 = 8.0;
+/// Text in a quote starts this far right of its bar.
+const QUOTE_INSET: f64 = 12.0;
+/// How far a selected block's highlight reaches past it.
+const HL_X: f64 = 8.0;
+const HL_Y: f64 = 4.0;
 
 define_class!(
     // SAFETY: NSView has no subclassing requirements; no Drop impl.
@@ -65,20 +74,36 @@ define_class!(
     }
 );
 
+/// A selectable element on screen: the arrow keys move between these.
+struct Block {
+    view: Retained<NSView>,
+    highlight: Retained<NSBox>,
+    text: String,
+}
+
 /// A scrolling area showing one node tree, padded, at the panel's width.
 pub struct Region {
     pub scroll: Retained<NSScrollView>,
     shown: RefCell<Option<Node>>,
+    /// Selectable elements, top to bottom.
+    blocks: RefCell<Vec<Block>>,
+    selected: Cell<Option<usize>>,
+    /// Vertical padding around the content.
+    pad_y: f64,
 }
 
 impl Region {
     pub fn new(mtm: MainThreadMarker) -> Self {
+        Self::with_padding(mtm, PAD_Y)
+    }
+
+    pub fn with_padding(mtm: MainThreadMarker, pad_y: f64) -> Self {
         let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setDocumentView(Some(&Flipped::new(mtm, NSSize::ZERO)));
-        Self { scroll, shown: RefCell::new(None) }
+        Self { scroll, shown: RefCell::new(None), blocks: RefCell::new(Vec::new()), selected: Cell::new(None), pad_y }
     }
 
     /// Render `node` (skipped if unchanged) and return the height it needs.
@@ -87,17 +112,50 @@ impl Region {
             return self.scroll.documentView().map_or(0.0, |d| d.frame().size.height);
         }
         *self.shown.borrow_mut() = Some(node.clone());
-        let built = build(mtm, node, WIDTH - 2.0 * PAD_X);
-        let height = built.size.height + 2.0 * PAD_Y;
+        let mut blocks = Vec::new();
+        let built = build(mtm, node, WIDTH - 2.0 * PAD_X, &mut blocks);
+        *self.blocks.borrow_mut() = blocks;
+        let height = built.size.height + 2.0 * self.pad_y;
         let doc = Flipped::new(mtm, NSSize::new(WIDTH, height));
-        built.view.setFrameOrigin(NSPoint::new(PAD_X, PAD_Y));
+        built.view.setFrameOrigin(NSPoint::new(PAD_X, self.pad_y));
         doc.addSubview(&built.view);
         self.scroll.setDocumentView(Some(&doc));
+        // Keep the selection across re-renders (e.g. while a reply streams in).
+        let keep = self.selected.take().filter(|&i| i < self.block_count());
+        self.select(keep);
         height
     }
 
     pub fn clear(&self) {
         *self.shown.borrow_mut() = None;
+        self.blocks.borrow_mut().clear();
+        self.selected.set(None);
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.blocks.borrow().len()
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected.get()
+    }
+
+    /// Highlight block `i` (and scroll to it), or nothing.
+    pub fn select(&self, i: Option<usize>) {
+        let blocks = self.blocks.borrow();
+        if let Some(old) = self.selected.get().and_then(|o| blocks.get(o)) {
+            old.highlight.setFillColor(&NSColor::clearColor());
+        }
+        let i = i.filter(|&i| i < blocks.len());
+        self.selected.set(i);
+        if let Some(b) = i.map(|i| &blocks[i]) {
+            b.highlight.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.18));
+            b.view.scrollRectToVisible(b.highlight.frame());
+        }
+    }
+
+    pub fn block_text(&self, i: usize) -> Option<String> {
+        self.blocks.borrow().get(i).map(|b| b.text.clone())
     }
 
     /// Show the end of the content (the newest part of a growing transcript).
@@ -116,9 +174,16 @@ struct Built {
     align: Align,
 }
 
-fn build(mtm: MainThreadMarker, node: &Node, width: f64) -> Built {
+fn build(mtm: MainThreadMarker, node: &Node, width: f64, blocks: &mut Vec<Block>) -> Built {
     match node {
-        Node::Text { text, style, align, markdown } => text_view(mtm, text, *style, *align, *markdown, width),
+        Node::Text { text, style, align, markdown, selectable } => {
+            let built = text_view(mtm, text, *style, *align, *markdown, width);
+            if *selectable { selectable_block(mtm, built, text, blocks) } else { built }
+        }
+        Node::Code { text, selectable } => {
+            let built = code_view(mtm, text, width);
+            if *selectable { selectable_block(mtm, built, text, blocks) } else { built }
+        }
         Node::Column { children, gap } => {
             let col = Flipped::new(mtm, NSSize::new(width, 0.0));
             let mut y = 0.0;
@@ -126,7 +191,7 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64) -> Built {
                 if i > 0 {
                     y += f64::from(*gap);
                 }
-                let b = build(mtm, child, width);
+                let b = build(mtm, child, width, blocks);
                 let x = if b.align == Align::Trailing { width - b.size.width } else { 0.0 };
                 b.view.setFrameOrigin(NSPoint::new(x, y));
                 col.addSubview(&b.view);
@@ -137,19 +202,33 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64) -> Built {
             Built { view: Retained::into_super(col), size, align: Align::Leading }
         }
         Node::Bubble { child, align } => {
-            let inner = build(mtm, child, width * 0.75 - 2.0 * BUBBLE_X);
+            let inner = build(mtm, child, width * 0.75 - 2.0 * BUBBLE_X, blocks);
             let size = NSSize::new(inner.size.width + 2.0 * BUBBLE_X, inner.size.height + 2.0 * BUBBLE_Y);
-            let b = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
-            b.setBoxType(NSBoxType::Custom);
-            b.setBorderWidth(0.0);
-            b.setCornerRadius(14.0);
-            b.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.09));
-            b.setContentViewMargins(NSSize::new(0.0, 0.0));
-            b.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+            let b = rounded_box(
+                mtm,
+                NSRect::new(NSPoint::ZERO, size),
+                14.0,
+                &NSColor::labelColor().colorWithAlphaComponent(0.09),
+            );
             // NSBox content isn't flipped: place from the bottom.
             inner.view.setFrameOrigin(NSPoint::new(BUBBLE_X, BUBBLE_Y));
             b.addSubview(&inner.view);
             Built { view: Retained::into_super(b), size, align: *align }
+        }
+        Node::Quote { child } => {
+            let inner = build(mtm, child, width - QUOTE_INSET, blocks);
+            let size = NSSize::new(inner.size.width + QUOTE_INSET, inner.size.height);
+            let wrap = Flipped::new(mtm, size);
+            let bar = rounded_box(
+                mtm,
+                NSRect::new(NSPoint::ZERO, NSSize::new(3.0, size.height)),
+                1.5,
+                &NSColor::controlAccentColor().colorWithAlphaComponent(0.8),
+            );
+            wrap.addSubview(&bar);
+            inner.view.setFrameOrigin(NSPoint::new(QUOTE_INSET, 0.0));
+            wrap.addSubview(&inner.view);
+            Built { view: Retained::into_super(wrap), size, align: Align::Leading }
         }
         Node::Spinner { label } => {
             let row = Flipped::new(mtm, NSSize::new(width, 20.0));
@@ -187,6 +266,54 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64) -> Built {
             width,
         ),
     }
+}
+
+/// Wrap `built` with a highlight that shows when it's selected.
+fn selectable_block(mtm: MainThreadMarker, built: Built, text: &str, blocks: &mut Vec<Block>) -> Built {
+    let wrap = Flipped::new(mtm, built.size);
+    // The highlight reaches past the element, so the wrapper must not clip.
+    wrap.setClipsToBounds(false);
+    let frame = NSRect::new(
+        NSPoint::new(-HL_X, -HL_Y),
+        NSSize::new(built.size.width + 2.0 * HL_X, built.size.height + 2.0 * HL_Y),
+    );
+    let highlight = rounded_box(mtm, frame, 8.0, &NSColor::clearColor());
+    wrap.addSubview(&highlight);
+    wrap.addSubview(&built.view);
+    let view: Retained<NSView> = Retained::into_super(wrap);
+    blocks.push(Block { view: view.clone(), highlight, text: text.to_string() });
+    Built { view, size: built.size, align: built.align }
+}
+
+fn rounded_box(mtm: MainThreadMarker, frame: NSRect, radius: f64, fill: &NSColor) -> Retained<NSBox> {
+    let b = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    b.setBoxType(NSBoxType::Custom);
+    b.setBorderWidth(0.0);
+    b.setCornerRadius(radius);
+    b.setFillColor(fill);
+    b.setContentViewMargins(NSSize::new(0.0, 0.0));
+    b.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+    b
+}
+
+/// Monospaced, wrapping, in a tinted box the full width.
+fn code_view(mtm: MainThreadMarker, text: &str, width: f64) -> Built {
+    let l = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    l.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CODE, unsafe { NSFontWeightRegular })));
+    l.setTextColor(Some(&NSColor::labelColor()));
+    l.setSelectable(true);
+    let inner_w = width - 2.0 * CODE_X;
+    let fit = l.cell().map_or(NSSize::new(inner_w, CODE * 1.4), |c| {
+        c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(inner_w, 1.0e6)))
+    });
+    let h = fit.height.ceil();
+    let size = NSSize::new(width, h + 2.0 * CODE_Y);
+    let b =
+        rounded_box(mtm, NSRect::new(NSPoint::ZERO, size), 8.0, &NSColor::labelColor().colorWithAlphaComponent(0.06));
+    // NSBox content isn't flipped: place from the bottom.
+    l.setFrame(NSRect::new(NSPoint::new(CODE_X, CODE_Y), NSSize::new(inner_w, h)));
+    b.addSubview(&l);
+    Built { view: Retained::into_super(b), size, align: Align::Leading }
 }
 
 fn text_view(mtm: MainThreadMarker, text: &str, style: TextStyle, align: Align, markdown: bool, width: f64) -> Built {

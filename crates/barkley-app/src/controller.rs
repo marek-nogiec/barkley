@@ -47,6 +47,8 @@ pub struct Ivars {
     command_held: Cell<bool>,
     /// Set while the input belongs to a plugin (after an `Action::Enter`).
     scope: RefCell<Option<Scope>>,
+    /// What the next reply quotes (⌘R on a block); shown as a card above the input.
+    quote: RefCell<Option<String>>,
     /// Set while the input is pinned to a plugin; a scope is always inside a pin.
     pin: RefCell<Option<Pin>>,
     /// Bumped on every request; answers and refreshes for older tokens are dropped.
@@ -121,12 +123,14 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for Controller {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _n: &NSNotification) {
+            self.select_block(None);
+            self.ui().fit_field(true);
             self.query_changed();
         }
 
         #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn do_command(&self, _control: &NSControl, _tv: &NSTextView, cmd: Sel) -> bool {
-            self.handle_command(cmd)
+        fn do_command(&self, _control: &NSControl, tv: &NSTextView, cmd: Sel) -> bool {
+            self.handle_command(cmd, tv)
         }
     }
 
@@ -220,6 +224,7 @@ impl Controller {
             command_held: Cell::new(false),
             scope: RefCell::new(None),
             pin: RefCell::new(None),
+            quote: RefCell::new(None),
             token: Arc::new(AtomicU64::new(0)),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -257,12 +262,27 @@ impl Controller {
     }
 
     /// Keyboard commands from the query field's editor.
-    fn handle_command(&self, cmd: Sel) -> bool {
+    fn handle_command(&self, cmd: Sel, tv: &NSTextView) -> bool {
         let scoped = self.ivars().scope.borrow().is_some();
-        if cmd == sel!(moveUp:) {
+        let rows = !self.ivars().items.borrow().is_empty();
+        let multiline = self.ui().field.stringValue().to_string().contains('\n');
+        if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
+            return false; // move the caret between lines
+        }
+        if cmd == sel!(moveUp:) && !rows && self.ui().block_count() > 0 {
+            self.move_block(-1);
+        } else if cmd == sel!(moveDown:) && !rows && self.ui().selected_block().is_some() {
+            self.move_block(1);
+        } else if cmd == sel!(moveUp:) {
             self.move_selection(-1);
         } else if cmd == sel!(moveDown:) {
             self.move_selection(1);
+        } else if cmd == sel!(insertNewline:) && shift_held() {
+            // Shift-Enter adds a line, like ⌥-Enter (insertNewlineIgnoringFieldEditor:).
+            // SAFETY: a standard responder action on the field editor; the sender may be nil.
+            unsafe { objc2_app_kit::NSStandardKeyBindingResponding::insertNewlineIgnoringFieldEditor(tv, None) };
+        } else if cmd == sel!(cancelOperation:) && self.ui().selected_block().is_some() {
+            self.select_block(None);
         } else if cmd == sel!(insertNewline:) {
             // A selected row runs; in a scope with no rows, Enter submits the text.
             if self.ui().table.selectedRow() >= 0 || !scoped {
@@ -279,8 +299,10 @@ impl Controller {
                 return false;
             }
         } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
-            // ⌫ on an empty input steps out: scope → plugin list → no pin.
-            if scoped {
+            // ⌫ on an empty input steps out: quote → scope → plugin list → no pin.
+            if self.ivars().quote.borrow().is_some() {
+                self.set_quote(None);
+            } else if scoped {
                 self.leave_scope();
             } else if self.ivars().pin.borrow().is_some() {
                 self.set_pin(None);
@@ -294,6 +316,70 @@ impl Controller {
         true
     }
 
+    /// Replace the input's text, resizing the bar to fit.
+    fn set_field(&self, text: &str) {
+        let ui = self.ui();
+        ui.field.setStringValue(&NSString::from_str(text));
+        ui.fit_field(self.ivars().shown.get());
+    }
+
+    /// ↑/↓ through the view's selectable blocks; ↓ past the last one goes back to the input.
+    fn move_block(&self, delta: isize) {
+        let ui = self.ui();
+        let n = ui.block_count();
+        let next = match (ui.selected_block(), delta < 0) {
+            (None, true) => n.checked_sub(1),
+            (None, false) => None,
+            (Some(i), true) => Some(i.saturating_sub(1)),
+            (Some(i), false) => (i + 1 < n).then_some(i + 1),
+        };
+        self.select_block(next);
+    }
+
+    /// Highlight a block; while one is, the placeholder lists what it can do.
+    fn select_block(&self, i: Option<usize>) {
+        let ui = self.ui();
+        if i.is_none() && ui.selected_block().is_none() {
+            return;
+        }
+        ui.select_block(i);
+        let placeholder = self.ivars().view.borrow().placeholder.clone();
+        let placeholder = placeholder.as_deref().unwrap_or(PLACEHOLDER);
+        ui.set_placeholder(if i.is_some() { "⌘C copy · ⌘R reply quoting it · Esc back" } else { placeholder });
+    }
+
+    /// ⌘C with a block selected: copy its text. False = not handled.
+    pub fn copy_block(&self) -> bool {
+        let ui = self.ui();
+        let Some(text) = ui.selected_block().and_then(|i| ui.block_text(i)) else { return false };
+        actions::copy(&text);
+        ui.set_placeholder("Copied");
+        true
+    }
+
+    /// ⌘R with a block selected: quote it in the next reply (a card above the input).
+    /// Only in a scope, where Enter sends to the plugin.
+    pub fn quote_block(&self) -> bool {
+        let ui = self.ui();
+        let Some(text) = ui.selected_block().and_then(|i| ui.block_text(i)) else { return false };
+        if self.ivars().scope.borrow().is_none() {
+            return false;
+        }
+        self.select_block(None);
+        self.set_quote(Some(text));
+        true
+    }
+
+    /// Set or clear what the next reply quotes; the card shows a short preview.
+    fn set_quote(&self, quote: Option<String>) {
+        if quote.is_none() && self.ivars().quote.borrow().is_none() {
+            return;
+        }
+        let preview = quote.as_deref().map(quote_preview);
+        self.ui().set_quote(self.mtm(), preview.as_deref(), self.ivars().shown.get());
+        *self.ivars().quote.borrow_mut() = quote;
+    }
+
     /// Ask for a view off the main thread; anything older is dropped.
     fn request(&self, source: Source) {
         let token = self.ivars().token.fetch_add(1, Ordering::SeqCst) + 1;
@@ -303,8 +389,8 @@ impl Controller {
 
     /// Hand the input to plugin `plugin` under `scope`, optionally submitting `submit`.
     fn enter(&self, plugin: String, scope: String, submit: Option<String>) {
-        let ui = self.ui();
-        ui.field.setStringValue(&NSString::from_str(""));
+        self.set_field("");
+        self.set_quote(None);
         if self.ivars().pin.borrow().is_none()
             && let Some(p) = self.ivars().dispatcher.borrow().plugin(&plugin)
         {
@@ -321,12 +407,18 @@ impl Controller {
     /// Enter in a scope: send the field's text to its plugin.
     fn submit(&self) {
         let ui = self.ui();
-        let text = ui.field.stringValue().to_string();
+        let mut text = ui.field.stringValue().to_string();
         if text.trim().is_empty() {
             return;
         }
         let Some((plugin, scope)) = self.scope_ids() else { return };
-        ui.field.setStringValue(&NSString::from_str(""));
+        // The plugin gets the quote as `> ` lines above the reply.
+        if let Some(q) = self.ivars().quote.borrow().as_deref() {
+            let quoted: String = q.trim_end().lines().map(|l| format!("> {l}\n")).collect();
+            text = format!("{quoted}\n{text}");
+        }
+        self.set_quote(None);
+        self.set_field("");
         self.request(Source::Scoped { plugin, scope, event: Event::Submit, text });
     }
 
@@ -363,10 +455,11 @@ impl Controller {
         if self.ivars().scope.borrow_mut().take().is_none() {
             return;
         }
+        self.set_quote(None);
         if self.ivars().pin.borrow().as_ref().is_some_and(|p| p.keyword.is_empty()) {
             self.set_pin(None);
         }
-        self.ui().field.setStringValue(&NSString::from_str(""));
+        self.set_field("");
         self.query_changed();
     }
 
@@ -384,7 +477,7 @@ impl Controller {
         };
         let rest = text.trim_start()[keyword.len()..].trim_start().to_string();
         self.set_pin(Some(Pin { keyword, label }));
-        self.ui().field.setStringValue(&NSString::from_str(&rest));
+        self.set_field(&rest);
         true
     }
 
@@ -561,6 +654,7 @@ impl Controller {
     /// A background action failed: reopen the panel with the reason.
     pub fn action_failed(&self, what: &str, detail: &str) {
         self.ivars().scope.borrow_mut().take();
+        self.set_quote(None);
         self.set_pin(None);
         if !self.ivars().shown.get() {
             self.show();
@@ -599,7 +693,7 @@ impl Controller {
     /// through the real UI path, logs what rendered, and exits.
     fn smoke_test(&self, query: String) {
         self.show();
-        self.ui().field.setStringValue(&objc2_foundation::NSString::from_str(&query));
+        self.set_field(&query);
         self.query_changed();
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
@@ -677,6 +771,9 @@ impl Controller {
                 if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
                     ui.snapshot(&path);
                 }
+                if std::env::var_os("BARKLEY_SMOKE_BLOCKS").is_some() {
+                    return c.smoke_blocks();
+                }
                 if std::env::var_os("BARKLEY_SMOKE_REOPEN").is_some() {
                     return c.smoke_reopen();
                 }
@@ -684,6 +781,63 @@ impl Controller {
             });
         });
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+    }
+
+    /// Debug-only (`BARKLEY_SMOKE_BLOCKS=1` after `BARKLEY_SMOKE_ENTER`): list the
+    /// selectable blocks, select the second-to-last with ↑↑, snapshot, then
+    /// quote it with ⌘R and snapshot the multi-line input. Never copies.
+    fn smoke_blocks(&self) {
+        let ui = self.ui();
+        let n = ui.block_count();
+        eprintln!("smoke: blocks={n}");
+        for i in 0..n {
+            eprintln!("smoke:   [{i}] {:?}", ui.block_text(i).unwrap_or_default());
+        }
+        self.move_block(-1);
+        self.move_block(-1);
+        eprintln!("smoke: selected={:?}", ui.selected_block());
+        let png = std::env::var("BARKLEY_SMOKE_PNG").ok();
+        let delayed = move |secs: f64, f: Box<dyn Fn(&Controller)>| {
+            let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| with(|c| f(c)));
+            unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+        };
+        let p1 = png.clone();
+        delayed(
+            0.4,
+            Box::new(move |c| {
+                if let Some(p) = &p1 {
+                    c.ui().snapshot(&p.replace(".png", "-selected.png"));
+                }
+                c.quote_block();
+                eprintln!("smoke: quote={:?}", c.ivars().quote.borrow());
+            }),
+        );
+        delayed(
+            1.0,
+            Box::new(move |c| {
+                if let Some(p) = &png {
+                    c.ui().snapshot(&p.replace(".png", "-quoted.png"));
+                }
+                if std::env::var_os("BARKLEY_SMOKE_REPLY").is_none() {
+                    std::process::exit(0);
+                }
+                c.set_field("what does this do? one sentence");
+                c.submit();
+            }),
+        );
+        let png2 = std::env::var("BARKLEY_SMOKE_PNG").ok();
+        delayed(
+            12.0,
+            Box::new(move |c| {
+                if let Some(above) = &c.ivars().view.borrow().above {
+                    eprintln!("smoke: after reply: {}", describe(above).replace('\n', " / "));
+                }
+                if let Some(p) = &png2 {
+                    c.ui().snapshot(&p.replace(".png", "-sent.png"));
+                }
+                std::process::exit(0);
+            }),
+        );
     }
 
     /// Debug-only (`BARKLEY_SMOKE_REOPEN=1` after `BARKLEY_SMOKE_ENTER`): hide and
@@ -740,7 +894,9 @@ fn describe(node: &barkley_core::Node) -> String {
             format!("column[{}]", children.iter().map(describe).collect::<Vec<_>>().join(" | "))
         }
         Node::Text { text, style, .. } => format!("text({style:?}: {text})"),
+        Node::Code { text, .. } => format!("code({text})"),
         Node::Bubble { child, .. } => format!("bubble({})", describe(child)),
+        Node::Quote { child } => format!("quote({})", describe(child)),
         Node::Spinner { label } => format!("spinner({})", label.as_deref().unwrap_or("")),
         Node::Divider => "divider".into(),
         Node::Unknown => "unknown".into(),
@@ -812,4 +968,33 @@ pub fn hover(window_point: objc2_foundation::NSPoint) {
 
 pub fn view_ready(token: u64, source: Source, view: View) {
     with(|c| c.view_ready(token, source, view));
+}
+
+/// At most 3 lines and 240 characters of `text`, with "…" if cut.
+fn quote_preview(text: &str) -> String {
+    let text = text.trim();
+    let mut out: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
+    if out.chars().count() > 240 {
+        out = out.chars().take(240).collect::<String>().trim_end().to_string();
+    }
+    if out.len() < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Whether Shift is held in the event being handled (Shift-Enter adds a line).
+fn shift_held() -> bool {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|e| e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift))
+}
+
+pub fn copy_block() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.copy_block()))
+}
+
+pub fn quote_block() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.quote_block()))
 }

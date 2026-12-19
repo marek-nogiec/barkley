@@ -26,7 +26,7 @@ fn open_url(url: &str) {
     }
 }
 
-fn copy(text: &str) {
+pub fn copy(text: &str) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
     pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });

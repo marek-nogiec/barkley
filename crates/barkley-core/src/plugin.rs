@@ -156,8 +156,10 @@ pub struct View {
 pub enum Node {
     List(Vec<Item>),
     Column { children: Vec<Node>, gap: u32 },
-    Text { text: String, style: TextStyle, align: Align, markdown: bool },
+    Text { text: String, style: TextStyle, align: Align, markdown: bool, selectable: bool },
+    Code { text: String, selectable: bool },
     Bubble { child: Box<Node>, align: Align },
+    Quote { child: Box<Node> },
     Spinner { label: Option<String> },
     Divider,
     Unknown,

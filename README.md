@@ -41,7 +41,10 @@ System Settings → General → Login Items.
 | ⌘1 … ⌘9 | run that row (hold ⌘ to see the numbers) |
 | Esc / click outside | hide |
 | keyword + Space or Tab (`cl `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
-| ⌫ on an empty input | step back: out of a chat to the plugin's list, then remove the pill |
+| ⌫ on an empty input | step back: remove a quote, leave a chat for the plugin's list, then remove the pill |
+| Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
+| ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
+| ⌘C / ⌘R on a selected block | copy it / quote it in your next reply |
 
 Bundled plugins:
 
@@ -283,11 +286,15 @@ A `list` that is the whole `below` region is the selectable result list.
 | `list` | `items`: rows, as above. |
 | `column` | `children`, stacked top to bottom, `gap` points apart (default 12). |
 | `text` | `text`; `style` `body` / `secondary` / `error`; `align` `leading` / `trailing`; `markdown: true` renders `**bold**`, `*italic*` and `` `code` ``. |
+| `code` | `text` in a monospaced, tinted box (e.g. a snippet). |
 | `bubble` | A tinted rounded box around `child`, at most ¾ wide; `align` as for text. |
+| `quote` | `child` with an accent bar on its left. |
 | `spinner` | Activity indicator with an optional `label`. |
 | `divider` | A hairline. |
 
-Unknown elements show a short note, so a plugin built for a newer Barkley still loads.
+`text` and `code` take `selectable: true`: the arrow keys then reach them (when there are no rows),
+⌘C copies their text, and ⌘R quotes them in the next submit, sent as `> ` lines above what you
+typed. Unknown elements show a short note, so a plugin built for a newer Barkley still loads.
 
 View fields: `placeholder` for the input, `busy` (spinner in the input bar), `refresh_ms` (ask again
 after that long; how progress and streaming show up) and `scope` (below).

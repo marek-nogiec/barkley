@@ -9,11 +9,12 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSBackingStoreType, NSBezierPath, NSBox, NSBoxType, NSColor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular,
-    NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView,
-    NSLineBreakMode, NSPanel, NSScreen, NSScrollView, NSTableCellView, NSTableColumn, NSTableRowView, NSTableView,
-    NSTableViewStyle, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAnimatablePropertyContainer, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSBox, NSBoxType,
+    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontWeightMedium,
+    NSFontWeightRegular, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreen, NSScrollView, NSTableCellView,
+    NSTableColumn, NSTableRowView, NSTableView, NSTableViewStyle, NSTextAlignment, NSTextField, NSView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CALayer;
@@ -45,6 +46,8 @@ const REGION_MAX_SHARE: f64 = 0.6;
 /// Where the query text starts (after the magnifier), and its height.
 const FIELD_X: f64 = 64.0;
 const FIELD_TEXT_H: f64 = 34.0;
+/// The input grows to about 6 lines, then scrolls.
+const FIELD_TEXT_MAX: f64 = 190.0;
 /// The plugin pill left of the query.
 const PILL_H: f64 = 30.0;
 const PILL_PAD: f64 = 12.0;
@@ -68,7 +71,8 @@ define_class!(
         }
 
         // ⌘1…⌘9 run the matching row. ⌘A selects the query: as a menu-bar app
-        // there is no Edit menu to supply it.
+        // there is no Edit menu to supply it. With a block selected, ⌘C copies
+        // it and ⌘R quotes it in the input.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             if let Some(n) = command_digit(event) {
@@ -76,6 +80,10 @@ define_class!(
                 true
             } else if is_command(event, "a") {
                 controller::select_query();
+                true
+            } else if (is_command(event, "c") && controller::copy_block())
+                || (is_command(event, "r") && controller::quote_block())
+            {
                 true
             } else {
                 unsafe { msg_send![super(self), performKeyEquivalent: event] }
@@ -214,6 +222,10 @@ struct Layout {
     /// Height of the region above the input (0 = none).
     above: f64,
     below: Below,
+    /// Height of the input bar (grows with multi-line input).
+    bar: f64,
+    /// Height of the quote card on top of the bar (0 = none).
+    quote: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -224,7 +236,7 @@ enum Below {
     Height(f64),
 }
 
-const EMPTY: Layout = Layout { above: 0.0, below: Below::Rows(0) };
+const EMPTY: Layout = Layout { above: 0.0, below: Below::Rows(0), bar: FIELD_H, quote: 0.0 };
 
 /// Where everything goes for one layout.
 struct Frames {
@@ -248,6 +260,8 @@ pub struct PanelUi {
     results: Retained<NSScrollView>,
     above: Region,
     below: Region,
+    /// What a reply will quote, shown above the input.
+    quote: Region,
     layout: Cell<Layout>,
     /// Left of the field: the plugin the input is pinned to.
     pill: Retained<NSBox>,
@@ -311,6 +325,8 @@ impl PanelUi {
             let iv = NSImageView::imageViewWithImage(&icon, mtm);
             iv.setFrame(NSRect::new(NSPoint::new(24.0, (FIELD_H - 28.0) / 2.0), NSSize::new(28.0, 28.0)));
             iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            // Stays on the first line as the bar grows.
+            iv.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
             bar.addSubview(&iv);
         }
         let field = NSTextField::initWithFrame(
@@ -326,8 +342,14 @@ impl PanelUi {
         field.setFocusRingType(NSFocusRingType::None);
         field.setFont(Some(&NSFont::systemFontOfSize(26.0)));
         field.setPlaceholderString(Some(&NSString::from_str("Woof?")));
-        field.setLineBreakMode(NSLineBreakMode::ByTruncatingHead);
-        field.setUsesSingleLineMode(true);
+        // Multi-line: Shift/⌥-Enter adds a line, and the bar grows with it.
+        field.setUsesSingleLineMode(false);
+        field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+        if let Some(cell) = field.cell() {
+            cell.setWraps(true);
+            cell.setScrollable(false);
+        }
+        field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         // SAFETY: delegate is weak; the controller lives for the whole process.
         unsafe { field.setDelegate(Some(ProtocolObject::from_ref(controller))) };
         bar.addSubview(&field);
@@ -373,6 +395,7 @@ impl PanelUi {
             NSRect::new(NSPoint::new(WIDTH - 24.0 - 18.0, (FIELD_H - 18.0) / 2.0), NSSize::new(18.0, 18.0)),
         );
         unsafe { busy.stopAnimation(None) };
+        busy.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         bar.addSubview(&busy);
 
         let pill = NSBox::initWithFrame(
@@ -386,6 +409,7 @@ impl PanelUi {
         pill.setContentViewMargins(NSSize::new(0.0, 0.0));
         pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         pill.setHidden(true);
+        pill.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         let pill_label = label(mtm, "", 17.0, NSRect::ZERO);
         pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
         pill.addSubview(&pill_label);
@@ -394,6 +418,8 @@ impl PanelUi {
         let (above, below) = (Region::new(mtm), Region::new(mtm));
         content.addSubview(&above.scroll);
         content.addSubview(&below.scroll);
+        let quote = Region::with_padding(mtm, 10.0);
+        content.addSubview(&quote.scroll);
 
         let ui = Self {
             panel,
@@ -407,6 +433,7 @@ impl PanelUi {
             results: scroll,
             above,
             below,
+            quote,
             layout: Cell::new(EMPTY),
             pill,
             pill_label,
@@ -435,31 +462,112 @@ impl PanelUi {
             }
             Some(node) => Below::Height(self.below.show(mtm, node).min(max)),
         };
-        self.apply(Layout { above, below }, animate);
-        self.above.scroll_to_bottom();
+        self.apply(Layout { above, below, ..self.layout.get() }, animate);
+        // Follow the newest content, unless a block is selected.
+        if self.above.selected().is_none() {
+            self.above.scroll_to_bottom();
+        }
         unsafe { if view.busy { self.busy.startAnimation(None) } else { self.busy.stopAnimation(None) } }
     }
 
     /// Show `label` as a pill left of the field (input pinned to a plugin), or hide it.
     pub fn set_pill(&self, label: Option<&str>) {
-        let field_y = self.field.frame().origin.y;
+        let (field_y, field_h) = (self.field.frame().origin.y, self.field.frame().size.height);
         let field_w = |x: f64| WIDTH - x - 24.0 - 18.0 - 8.0;
         let Some(text) = label else {
             self.pill.setHidden(true);
-            self.field
-                .setFrame(NSRect::new(NSPoint::new(FIELD_X, field_y), NSSize::new(field_w(FIELD_X), FIELD_TEXT_H)));
+            self.field.setFrame(NSRect::new(NSPoint::new(FIELD_X, field_y), NSSize::new(field_w(FIELD_X), field_h)));
             return;
         };
         self.pill_label.setStringValue(&NSString::from_str(text));
         let text_w = self.pill_label.cell().map_or(80.0, |c| c.cellSize().width).ceil();
         let w = text_w + 2.0 * PILL_PAD;
-        self.pill.setFrame(NSRect::new(NSPoint::new(FIELD_X, (FIELD_H - PILL_H) / 2.0), NSSize::new(w, PILL_H)));
+        let pill_y = self.bar.frame().size.height - (FIELD_H + PILL_H) / 2.0;
+        self.pill.setFrame(NSRect::new(NSPoint::new(FIELD_X, pill_y), NSSize::new(w, PILL_H)));
         let label_h = 22.0;
         self.pill_label
             .setFrame(NSRect::new(NSPoint::new(PILL_PAD, (PILL_H - label_h) / 2.0), NSSize::new(text_w, label_h)));
         self.pill.setHidden(false);
         let x = FIELD_X + w + 10.0;
-        self.field.setFrame(NSRect::new(NSPoint::new(x, field_y), NSSize::new(field_w(x), FIELD_TEXT_H)));
+        self.field.setFrame(NSRect::new(NSPoint::new(x, field_y), NSSize::new(field_w(x), field_h)));
+        self.fit_field(false);
+    }
+
+    /// Grow or shrink the bar to fit the field's text (up to ~6 lines).
+    pub fn fit_field(&self, animate: bool) {
+        let width = self.field.frame().size.width;
+        let mut text_h = self.field.cell().map_or(FIELD_TEXT_H, |c| {
+            c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(width, 1.0e6))).height.ceil()
+        });
+        // Measuring ignores a trailing newline, but the caret sits on that empty line.
+        if self.field.stringValue().to_string().ends_with('\n')
+            && let Some(font) = self.field.font()
+        {
+            text_h += (font.ascender() - font.descender() + font.leading()).ceil();
+        }
+        let bar = FIELD_H + text_h.clamp(FIELD_TEXT_H, FIELD_TEXT_MAX) - FIELD_TEXT_H;
+        let layout = self.layout.get();
+        if layout.bar == bar {
+            return;
+        }
+        // Not animated: the field editor has to match the field's new size at once.
+        let _ = animate;
+        self.apply(Layout { bar, ..layout }, false);
+        // The field editor (and its clip view) don't follow the field's resize.
+        if let Some(editor) = self.field.currentEditor() {
+            let bounds = self.field.bounds();
+            let rect = self.field.cell().map_or(bounds, |c| c.drawingRectForBounds(bounds));
+            // SAFETY: the field editor is in the view tree while editing.
+            if let Some(clip) = unsafe { editor.superview() } {
+                clip.setFrame(rect);
+            }
+            editor.setFrameSize(NSSize::new(rect.size.width, editor.frame().size.height.max(rect.size.height)));
+            editor.scrollRangeToVisible(editor.selectedRange());
+        }
+    }
+
+    /// Show `text` in a quote card above the input (what a reply will quote), or remove it.
+    pub fn set_quote(&self, mtm: MainThreadMarker, text: Option<&str>, animate: bool) {
+        let height = match text {
+            Some(t) => self.quote.show(
+                mtm,
+                &Node::Quote {
+                    child: Box::new(Node::Text {
+                        text: t.to_string(),
+                        style: barkley_core::TextStyle::Secondary,
+                        align: barkley_core::Align::Leading,
+                        markdown: false,
+                        selectable: false,
+                    }),
+                },
+            ),
+            None => {
+                self.quote.clear();
+                0.0
+            }
+        };
+        self.apply(Layout { quote: height, ..self.layout.get() }, animate);
+    }
+
+    /// Selectable blocks in both regions, numbered top to bottom.
+    pub fn block_count(&self) -> usize {
+        self.above.block_count() + self.below.block_count()
+    }
+
+    pub fn selected_block(&self) -> Option<usize> {
+        let n = self.above.block_count();
+        self.above.selected().or_else(|| self.below.selected().map(|i| i + n))
+    }
+
+    pub fn select_block(&self, i: Option<usize>) {
+        let n = self.above.block_count();
+        self.above.select(i.filter(|&i| i < n));
+        self.below.select(i.filter(|&i| i >= n).map(|i| i - n));
+    }
+
+    pub fn block_text(&self, i: usize) -> Option<String> {
+        let n = self.above.block_count();
+        if i < n { self.above.block_text(i) } else { self.below.block_text(i - n) }
     }
 
     /// Window-space y of the bar's top when nothing is above it: 25 % down the screen.
@@ -475,13 +583,13 @@ impl PanelUi {
             Below::Height(h) => h,
         };
         let below = if below_h > 0.0 { below_h + 1.0 } else { 0.0 };
-        let h = above + FIELD_H + below;
+        let h = above + layout.quote + layout.bar + below;
         // Grow upward from the bar; past the screen top, push the bar down instead.
         let top = (self.bar_top() + above).min(self.win_h.get() - MARGIN);
         Frames {
             glass: NSRect::new(NSPoint::new(MARGIN, top - h), NSSize::new(WIDTH, h)),
-            bar_y: above,
-            below_y: above + FIELD_H + 1.0,
+            bar_y: above + layout.quote,
+            below_y: above + layout.quote + layout.bar + 1.0,
             below_h,
         }
     }
@@ -490,9 +598,10 @@ impl PanelUi {
         let before = self.layout.replace(layout);
         let f = self.frames(layout);
         let bounds = NSRect::new(NSPoint::ZERO, f.glass.size);
-        let bar = NSRect::new(NSPoint::new(0.0, f.bar_y), NSSize::new(WIDTH, FIELD_H));
+        let bar = NSRect::new(NSPoint::new(0.0, f.bar_y), NSSize::new(WIDTH, layout.bar));
         let line = |y: f64| NSRect::new(NSPoint::new(20.0, y), NSSize::new(WIDTH - 40.0, 1.0));
-        let sep_above = (line(f.bar_y - 1.0), if layout.above > 0.0 { 1.0 } else { 0.0 });
+        let sep_above = (line(f.bar_y - layout.quote - 1.0), if layout.above > 0.0 { 1.0 } else { 0.0 });
+        let quote = NSRect::new(NSPoint::new(0.0, f.bar_y - layout.quote), NSSize::new(WIDTH, layout.quote));
         let sep_below = (line(f.below_y - 1.0), if f.below_h > 0.0 { 1.0 } else { 0.0 });
         let above = NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, layout.above));
         let rows = matches!(layout.below, Below::Rows(_));
@@ -503,6 +612,7 @@ impl PanelUi {
 
         let (glass, content, bar_view) = (self.glass.clone(), self.content.clone(), self.bar.clone());
         let (sa, sb) = (self.separator_above.clone(), self.separator_below.clone());
+        let quote_view = self.quote.scroll.clone();
         let (above_view, below_view, results_view) =
             (self.above.scroll.clone(), self.below.scroll.clone(), self.results.clone());
         let set = move |animated: bool| {
@@ -517,6 +627,7 @@ impl PanelUi {
             frame!(sa, sep_above.0);
             frame!(sb, sep_below.0);
             frame!(above_view, above);
+            frame!(quote_view, quote);
             frame!(below_view, below);
             frame!(results_view, results);
             if animated {

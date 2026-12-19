@@ -160,6 +160,7 @@ mod tests {
                         style: Default::default(),
                         align: Default::default(),
                         markdown: false,
+                        selectable: false,
                     }),
                     ..View::default()
                 };

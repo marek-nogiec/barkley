@@ -134,6 +134,15 @@ pub enum Node {
         /// Inline markup: `**bold**`, `*italic*`, `` `code` ``.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         markdown: bool,
+        /// Reachable with the arrow keys, to copy (⌘C) or quote in a reply (⌘R).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        selectable: bool,
+    },
+    /// Preformatted monospaced text in a tinted box, e.g. a code snippet.
+    Code {
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        selectable: bool,
     },
     /// A rounded, tinted box around `child`, at most 3/4 of the width.
     Bubble {
@@ -141,6 +150,8 @@ pub enum Node {
         #[serde(default, skip_serializing_if = "Align::is_leading")]
         align: Align,
     },
+    /// Quoted content: `child` with an accent bar on its left.
+    Quote { child: Box<Node> },
     /// An activity spinner, with an optional label next to it.
     Spinner {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,19 +236,48 @@ impl Node {
     }
 
     pub fn text(text: impl Into<String>) -> Self {
-        Node::Text { text: text.into(), style: TextStyle::Body, align: Align::Leading, markdown: false }
+        Node::Text {
+            text: text.into(),
+            style: TextStyle::Body,
+            align: Align::Leading,
+            markdown: false,
+            selectable: false,
+        }
     }
 
     pub fn styled(text: impl Into<String>, style: TextStyle) -> Self {
-        Node::Text { text: text.into(), style, align: Align::Leading, markdown: false }
+        Node::Text { text: text.into(), style, align: Align::Leading, markdown: false, selectable: false }
     }
 
     pub fn markdown(text: impl Into<String>) -> Self {
-        Node::Text { text: text.into(), style: TextStyle::Body, align: Align::Leading, markdown: true }
+        Node::Text {
+            text: text.into(),
+            style: TextStyle::Body,
+            align: Align::Leading,
+            markdown: true,
+            selectable: false,
+        }
+    }
+
+    pub fn code(text: impl Into<String>) -> Self {
+        Node::Code { text: text.into(), selectable: false }
+    }
+
+    /// Make a text or code element reachable with the arrow keys (copy, quote).
+    /// Other elements are returned unchanged.
+    pub fn selectable(mut self) -> Self {
+        if let Node::Text { selectable, .. } | Node::Code { selectable, .. } = &mut self {
+            *selectable = true;
+        }
+        self
     }
 
     pub fn bubble(child: Node, align: Align) -> Self {
         Node::Bubble { child: Box::new(child), align }
+    }
+
+    pub fn quote(child: Node) -> Self {
+        Node::Quote { child: Box::new(child) }
     }
 
     pub fn spinner(label: Option<&str>) -> Self {
@@ -455,6 +495,9 @@ mod tests {
                 Node::markdown("**yo**"),
                 Node::spinner(Some("Thinking…")),
                 Node::Divider,
+                Node::markdown("para").selectable(),
+                Node::code("fn main() {}").selectable(),
+                Node::quote(Node::styled("quoted", TextStyle::Secondary)),
                 Node::styled("oops", TextStyle::Error),
             ]))
             .placeholder("Reply…")
@@ -465,6 +508,7 @@ mod tests {
         let back: Output = serde_json::from_str(&json).unwrap();
         assert_eq!(back.view, Some(view));
 
+        assert!(json.contains(r#"{"type":"code","text":"fn main() {}","selectable":true}"#), "{json}");
         let future: Node = serde_json::from_str(r#"{"type":"chart","points":[1,2]}"#).unwrap();
         assert_eq!(future, Node::Unknown);
     }
