@@ -91,6 +91,8 @@ fn glass_tint(alpha: f64) -> Retained<NSColor> {
 const INPUT_BOTTOM: f64 = 16.0;
 /// The line under the input (a view's `footer`).
 const FOOTER_H: f64 = 16.0;
+/// Room between the input's last line and the footer under it.
+const FOOTER_GAP: f64 = 10.0;
 /// The expanded input's header strip, and the icon and pill in it.
 const STRIP_H: f64 = 32.0;
 const ICON_SMALL: f64 = 15.0;
@@ -835,9 +837,9 @@ impl PanelUi {
                 bottom += 14.0 - INPUT_BOTTOM + tray_h + INPUT_BOTTOM;
             }
             if !self.footer.isHidden() {
-                let y = bottom - INPUT_BOTTOM + 2.0;
+                let y = bottom - INPUT_BOTTOM + FOOTER_GAP;
                 self.footer.setFrame(NSRect::new(NSPoint::new(24.0, y), NSSize::new(WIDTH - 48.0, FOOTER_H)));
-                bottom += FOOTER_H;
+                bottom += FOOTER_H + FOOTER_GAP - 2.0;
             }
             (bottom, field)
         } else {
