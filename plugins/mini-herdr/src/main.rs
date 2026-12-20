@@ -121,7 +121,7 @@ struct Chat {
     /// The space it's grouped under, e.g. "barkley".
     project: String,
     status: String,
-    /// The terminal's title, e.g. Claude's name for the session.
+    /// Herdr's title for the pane: the name you gave it, else the terminal title.
     terminal_title: Option<String>,
     session: Option<Session>,
 }
@@ -136,12 +136,45 @@ struct Session {
 /// The Claude terminals, in the app's space order.
 fn load_chats() -> Result<Vec<Chat>, String> {
     let ls = hc(&["ls"])?;
-    Ok(chats(&ls, &space_order(), |t| hc(&["get", t]).ok()))
+    Ok(chats(&ls, &AppLayout::load(), |t| hc(&["get", t]).ok()))
 }
+
+/// What the Herdr app window shows: its spaces top to bottom, and the names
+/// you gave panes, by terminal.
+#[derive(Debug, Default)]
+struct AppLayout {
+    spaces: Vec<String>,
+    names: HashMap<String, String>,
+}
+
+impl AppLayout {
+    /// From `herdr-app ls`; empty when the app isn't running.
+    fn load() -> Self {
+        run_json("herdr-app", &["ls"]).map(|ls| Self::parse(&ls)).unwrap_or_default()
+    }
+
+    fn parse(ls: &Value) -> Self {
+        let mut layout = AppLayout::default();
+        for space in ls["spaces"].as_array().into_iter().flatten() {
+            layout.spaces.extend(space["name"].as_str().map(str::to_string));
+            let terminals =
+                space["tabs"].as_array().into_iter().flatten().flat_map(|t| t["terminals"].as_array()).flatten();
+            for t in terminals {
+                if let (Some(id), Some(name)) = (t["terminal"].as_str(), t["name"].as_str().filter(|n| !n.is_empty())) {
+                    layout.names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+        layout
+    }
+}
+
+/// Claude Code's default terminal title, which says nothing about the chat.
+const GENERIC_TITLE: &str = "Claude Code";
 
 /// Claude Code terminals of `hc ls`, grouped by space (the part of `where`
 /// before " / "), spaces in `order`. `get` looks up one terminal (`hc get`).
-fn chats(ls: &Value, order: &[String], get: impl Fn(&str) -> Option<Value>) -> Vec<Chat> {
+fn chats(ls: &Value, layout: &AppLayout, get: impl Fn(&str) -> Option<Value>) -> Vec<Chat> {
     let empty = Vec::new();
     let mut out: Vec<(usize, usize, Chat)> = ls["terminals"]
         .as_array()
@@ -155,9 +188,12 @@ fn chats(ls: &Value, order: &[String], get: impl Fn(&str) -> Option<Value>) -> V
             let folder = t["cwd"].as_str().and_then(|c| Path::new(c).file_name()).and_then(|n| n.to_str());
             let project = space.or(folder).unwrap_or(&terminal).to_string();
             let details = get(&terminal);
-            let title = details.as_ref().and_then(|d| d["title"].as_str()).map(clean_title).filter(|t| !t.is_empty());
+            // The pane's name in Herdr, else its title (what Claude calls the session).
+            let pane_title = details.as_ref().and_then(|d| d["title"].as_str()).map(clean_title);
+            let title =
+                layout.names.get(&terminal).cloned().or(pane_title).filter(|t| !t.is_empty() && t != GENERIC_TITLE);
             let pid = details.as_ref().and_then(|d| d["foreground"]["pid"].as_u64());
-            let rank = order.iter().position(|s| *s == project).unwrap_or(usize::MAX);
+            let rank = layout.spaces.iter().position(|s| *s == project).unwrap_or(usize::MAX);
             let chat = Chat {
                 project,
                 status: t["status"].as_str().unwrap_or("idle").to_string(),
@@ -170,13 +206,6 @@ fn chats(ls: &Value, order: &[String], get: impl Fn(&str) -> Option<Value>) -> V
         .collect();
     out.sort_by_key(|(rank, i, _)| (*rank, *i));
     out.into_iter().map(|(_, _, c)| c).collect()
-}
-
-/// The app's space names, top to bottom. Empty when the app isn't running.
-fn space_order() -> Vec<String> {
-    let Ok(ls) = run_json("herdr-app", &["ls"]) else { return Vec::new() };
-    let spaces = ls["spaces"].as_array().cloned().unwrap_or_default();
-    spaces.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect()
 }
 
 /// `h` alone: every chat. `h <text>`: those whose title, project or last
@@ -230,8 +259,10 @@ fn status_tag(status: &str) -> Option<&'static str> {
 impl Chat {
     fn title(&self, t: &Transcript) -> String {
         let name = self.session.as_ref().and_then(|s| s.name.clone());
-        name.or_else(|| t.title.clone())
-            .or_else(|| self.terminal_title.clone())
+        self.terminal_title
+            .clone()
+            .or(name)
+            .or_else(|| t.title.clone())
             .or_else(|| t.messages.iter().find(|m| m.0 == Speaker::User).map(|m| chat::summary(&m.1)))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| format!("Claude in {}", self.project))
@@ -650,11 +681,25 @@ mod tests {
     #[test]
     fn live_claude_terminals_grouped_by_space_in_app_order() {
         let get = |t: &str| (t == "t2").then(|| json!({"title": "✳ Fix tests", "foreground": {"pid": 0}}));
-        let got = chats(&ls(), &["home".into(), "barkley".into()], get);
+        let layout = AppLayout { spaces: vec!["home".into(), "barkley".into()], ..AppLayout::default() };
+        let got = chats(&ls(), &layout, get);
         assert_eq!(got, [chat("t1", "home", "idle", None), chat("t2", "barkley", "working", Some("Fix tests"))]);
         // Without the app's order, the order hc lists them in.
-        let got = chats(&ls(), &[], |_| None);
+        let got = chats(&ls(), &AppLayout::default(), |_| None);
         assert_eq!(got.iter().map(|c| c.terminal.as_str()).collect::<Vec<_>>(), ["t2", "t1"]);
+    }
+
+    #[test]
+    fn pane_name_beats_terminal_title_and_generic_title_is_skipped() {
+        let app = json!({"spaces": [{"name": "home", "tabs": [{"terminals": [
+            {"terminal": "t1", "name": "Inbox triage"}, {"terminal": "t2", "name": null}
+        ]}]}]});
+        let layout = AppLayout::parse(&app);
+        assert_eq!(layout.spaces, ["home"]);
+        let get = |_: &str| Some(json!({"title": "Claude Code"}));
+        let got = chats(&ls(), &layout, get);
+        let titles: Vec<_> = got.iter().map(|c| (c.terminal.as_str(), c.terminal_title.as_deref())).collect();
+        assert_eq!(titles, [("t1", Some("Inbox triage")), ("t2", None)]);
     }
 
     #[test]
