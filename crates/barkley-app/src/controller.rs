@@ -85,6 +85,7 @@ define_class!(
     unsafe impl NSApplicationDelegate for Controller {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _n: &NSNotification) {
+            std::thread::spawn(crate::attach::clean_up_drops);
             let mtm = self.mtm();
             let _ = self.ivars().ui.set(PanelUi::build(mtm, self));
             let _ = self.ivars().status.set(status_item::install(mtm, self));

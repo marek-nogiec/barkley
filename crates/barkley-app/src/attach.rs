@@ -47,13 +47,40 @@ pub fn keep(path: &str) -> String {
     let copy = || -> Option<String> {
         let name = Path::new(path).file_name()?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
-        let dir = Path::new(&std::env::var_os("HOME")?).join(format!("Library/Caches/barkley/dropped/{stamp}"));
+        clean_up_drops();
+        let dir = drops_dir()?.join(stamp.to_string());
         std::fs::create_dir_all(&dir).ok()?;
         let to = dir.join(name);
         std::fs::copy(path, &to).ok()?;
         Some(to.to_string_lossy().into_owned())
     };
     copy().unwrap_or_else(|| path.to_string())
+}
+
+/// How long copied drops are kept.
+const DROP_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+fn drops_dir() -> Option<std::path::PathBuf> {
+    Some(Path::new(&std::env::var_os("HOME")?).join("Library/Caches/barkley/dropped"))
+}
+
+/// Forget copied drops older than a day (their chats then show the path as text).
+pub fn clean_up_drops() {
+    if let Some(dir) = drops_dir() {
+        clean_up(&dir, DROP_TTL);
+    }
+}
+
+/// Delete `dir`'s entries (one folder per drop) last changed over `ttl` ago.
+fn clean_up(dir: &Path, ttl: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ttl));
+        if old {
+            let path = entry.path();
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
 }
 
 /// Under the system's temporary folders (`/var/folders`, `/tmp`).
@@ -261,5 +288,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "hi");
         std::fs::remove_dir_all(Path::new(&kept).parent().unwrap()).unwrap();
         assert_eq!(keep("/Users/nobody/missing.png"), "/Users/nobody/missing.png");
+    }
+
+    #[test]
+    fn clean_up_removes_only_old_entries() {
+        let dir = std::env::temp_dir().join("barkley-clean-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("1")).unwrap();
+        std::fs::write(dir.join("1/a.png"), "x").unwrap();
+        clean_up(&dir, std::time::Duration::from_secs(3600));
+        assert!(dir.join("1/a.png").exists(), "fresh drops stay");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        clean_up(&dir, std::time::Duration::from_millis(1));
+        assert!(!dir.join("1").exists(), "old drops go");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
