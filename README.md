@@ -11,7 +11,8 @@ A tiny Alfred-style launcher for macOS 26+ with a Liquid Glass UI, written in Ru
 
 Everything it can do comes from plugins: small programs that turn what you type into a list of rows.
 Plugins can be shell scripts or Rust binaries. The bundled ones (web search, bookmarks, units,
-audio devices, kill, empty trash) are ordinary plugins, built the same way you'd build your own.
+audio devices, kill, empty trash, reboot, restart) are ordinary plugins, built the same way
+you'd build your own.
 
 ## Install
 
@@ -68,6 +69,8 @@ Bundled plugins:
 | `c why is the sky blue`, `c` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `c` alone lists them with a status dot (writing, failed, unread reply), and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
 | `h`, `h barkley` | Herdr | The Claude Code terminals of the Herdr app, grouped by space, with their status. Enter opens one as a chat: its transcript above the input, what you type goes to that Claude, and its permission prompts show as rows to answer. See [Herdr](#herdr). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
+| `reboot` | Reboot | Restarts the Mac. Apps quit normally first, so unsaved work can stop it. Goes through System Events, so macOS asks for Automation permission once. |
+| `restart bt`, `restart audio`, `restart wifi`, `restart network` | Restart | Turns Bluetooth or Wi-Fi off and on, restarts Core Audio, or cycles every connected network link (Wi-Fi and wired) and flushes DNS. Audio and network ask for your password. `restart` alone lists all four. |
 
 ## Config
 

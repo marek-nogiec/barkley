@@ -1,0 +1,4 @@
+name = "Reboot"
+keyword = "reboot"
+run = "./run.sh"
+timeout_ms = 500
