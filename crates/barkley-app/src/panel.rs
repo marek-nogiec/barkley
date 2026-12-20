@@ -65,9 +65,10 @@ const CHAT_LINE_HEIGHT: f64 = 1.3;
 /// How much of the window background tints the glass: search, and chats.
 const GLASS_TINT: f64 = 0.55;
 const GLASS_TINT_CHAT: f64 = 0.78;
-/// The glass tint's gray in dark mode (0 black, 1 white): a soft charcoal,
-/// lighter than the window background, so the panel reads gray, not black.
-const GLASS_GRAY_DARK: f64 = 0.28;
+/// The glass tint's gray in dark mode (0 black, 1 white): charcoal, between
+/// the window background (0.09) and a soft gray (0.28), so the panel reads
+/// gray rather than black.
+const GLASS_GRAY_DARK: f64 = 0.18;
 /// In light mode: the light window background.
 const GLASS_GRAY_LIGHT: f64 = 0.93;
 
