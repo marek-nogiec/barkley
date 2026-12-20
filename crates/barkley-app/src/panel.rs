@@ -65,6 +65,28 @@ const CHAT_LINE_HEIGHT: f64 = 1.3;
 /// How much of the window background tints the glass: search, and chats.
 const GLASS_TINT: f64 = 0.55;
 const GLASS_TINT_CHAT: f64 = 0.78;
+/// The glass tint's gray in dark mode (0 black, 1 white): a soft charcoal,
+/// lighter than the window background, so the panel reads gray, not black.
+const GLASS_GRAY_DARK: f64 = 0.28;
+/// In light mode: the light window background.
+const GLASS_GRAY_LIGHT: f64 = 0.93;
+
+/// The glass tint at `alpha`, gray for dark or light mode as the panel's
+/// appearance changes.
+fn glass_tint(alpha: f64) -> Retained<NSColor> {
+    let provider = block2::RcBlock::new(move |appearance: std::ptr::NonNull<objc2_app_kit::NSAppearance>| {
+        let names = objc2_foundation::NSArray::from_slice(&[unsafe { objc2_app_kit::NSAppearanceNameAqua }, unsafe {
+            objc2_app_kit::NSAppearanceNameDarkAqua
+        }]);
+        let best = unsafe { appearance.as_ref() }.bestMatchFromAppearancesWithNames(&names);
+        let dark = best.is_some_and(|n| &*n == unsafe { objc2_app_kit::NSAppearanceNameDarkAqua });
+        let white = if dark { GLASS_GRAY_DARK } else { GLASS_GRAY_LIGHT };
+        let color = Retained::autorelease_return(NSColor::colorWithWhite_alpha(white, alpha));
+        std::ptr::NonNull::new(color).expect("a color")
+    });
+    // SAFETY: the provider returns a valid, autoreleased color.
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
+}
 /// Room under an expanded input's text (or its files), like the top of the panel's content.
 const INPUT_BOTTOM: f64 = 16.0;
 /// The line under the input (a view's `footer`).
@@ -397,7 +419,7 @@ impl PanelUi {
         glass.setStyle(NSGlassEffectViewStyle::Regular);
         glass.setCornerRadius(CORNER);
         // Frost it more than the default so text behind doesn't compete with results.
-        glass.setTintColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(GLASS_TINT)));
+        glass.setTintColor(Some(&glass_tint(GLASS_TINT)));
         root.addSubview(&glass);
 
         let content = FlippedView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, FIELD_H)));
@@ -683,7 +705,7 @@ impl PanelUi {
         self.field.setFont(Some(&NSFont::systemFontOfSize(size)));
         // Chats are for reading: less of what's behind shows through.
         let tint = if on { GLASS_TINT_CHAT } else { GLASS_TINT };
-        self.glass.setTintColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(tint)));
+        self.glass.setTintColor(Some(&glass_tint(tint)));
         self.fit_field(false);
     }
 

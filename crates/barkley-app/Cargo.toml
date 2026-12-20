@@ -38,7 +38,7 @@ version = "0.3"
 default-features = false
 features = [
     "std", "block2", "objc2-quartz-core", "objc2-core-foundation",
-    "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSPanel", "NSView", "NSControl", "NSCell",
+    "NSApplication", "NSAppearance", "NSColorList", "NSResponder", "NSRunningApplication", "NSWindow", "NSPanel", "NSView", "NSControl", "NSCell",
     "NSTextField", "NSText", "NSTextView", "NSTableView", "NSTableColumn", "NSTableRowView", "NSTableCellView",
     "NSScrollView", "NSClipView", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSFontDescriptor", "NSImage", "NSImageView",
     "NSImageCell", "NSGlassEffectView", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility",
