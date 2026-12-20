@@ -19,7 +19,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CALayer;
 
-use barkley_core::{Action, Icon, Item, Node, View};
+use barkley_core::{Action, Icon, Item, Node, Status, View};
 
 use crate::anim;
 use crate::controller::{self, Controller};
@@ -509,8 +509,9 @@ impl PanelUi {
             Some(node) => Below::Height(self.below.show(mtm, node).min(max)),
         };
         self.apply(Layout { above, below, ..self.layout.get() }, animate);
-        // Follow the newest content, unless a block is selected or you scrolled up.
-        if follow && self.above.selected().is_none() {
+        // Follow the newest content, unless you scrolled up (a selected block
+        // you moved to scrolls you up too).
+        if follow {
             self.above.scroll_to_bottom();
         }
         self.update_to_bottom();
@@ -880,6 +881,15 @@ pub fn make_cell(
         iv.setContentTintColor(Some(&tint));
         cell.addSubview(&iv);
     }
+    if let Some(status) = item.status {
+        // Alone it fills the icon column; with an icon it sits on its corner.
+        let (d, center) = if item.icon.is_some() {
+            (9.0, NSPoint::new(icon_x + ICON - 4.0, (ROW_H - ICON) / 2.0 + 4.0))
+        } else {
+            (10.0, NSPoint::new(icon_x + ICON / 2.0, ROW_H / 2.0))
+        };
+        cell.addSubview(&status_dot(mtm, status, d, center));
+    }
 
     // Accessory first, so the text knows how much room is left.
     let mut text_right = right;
@@ -946,6 +956,30 @@ fn key_badge(mtm: MainThreadMarker, text: &str, right: f64) -> Retained<NSBox> {
     l.setTextColor(Some(&NSColor::secondaryLabelColor()));
     l.setAlignment(NSTextAlignment::Center);
     b.addSubview(&l);
+    b
+}
+
+fn status_dot(mtm: MainThreadMarker, status: Status, d: f64, center: NSPoint) -> Retained<NSBox> {
+    let color = match status {
+        Status::Idle => NSColor::tertiaryLabelColor(),
+        Status::Running => NSColor::systemGreenColor(),
+        Status::Waiting => NSColor::systemOrangeColor(),
+        Status::Done => NSColor::systemBlueColor(),
+        Status::Error => NSColor::systemRedColor(),
+    };
+    let frame = NSRect::new(NSPoint::new(center.x - d / 2.0, center.y - d / 2.0), NSSize::new(d, d));
+    let b = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    b.setBoxType(NSBoxType::Custom);
+    b.setBorderWidth(0.0);
+    b.setCornerRadius(d / 2.0);
+    b.setFillColor(&color);
+    b.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+    if status == Status::Running {
+        b.setWantsLayer(true);
+        if let Some(layer) = b.layer() {
+            anim::pulse(&layer);
+        }
+    }
     b
 }
 

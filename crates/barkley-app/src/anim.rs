@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSAnimationContext, NSWorkspace};
-use objc2_foundation::{NSString, NSValue};
+use objc2_foundation::{NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction, CASpringAnimation,
     CATransform3D, CATransform3DIdentity, NSValueCATransform3DAdditions, kCAFillModeBackwards, kCAFillModeForwards,
@@ -48,6 +48,22 @@ fn transform_value(t: CATransform3D) -> Retained<NSValue> {
 
 fn key(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
+}
+
+/// Slow breathing fade, forever (a "running" status dot). Still under Reduce Motion.
+pub fn pulse(layer: &CALayer) {
+    if reduce_motion() {
+        return;
+    }
+    let a = CABasicAnimation::animationWithKeyPath(Some(&key("opacity")));
+    unsafe {
+        a.setFromValue(Some(&NSNumber::new_f32(1.0)));
+        a.setToValue(Some(&NSNumber::new_f32(0.3)));
+    }
+    a.setDuration(0.9);
+    a.setAutoreverses(true);
+    a.setRepeatCount(f32::INFINITY);
+    layer.addAnimation_forKey(&a, Some(&key("barkley.pulse")));
 }
 
 /// Springy scale-up from `from_scale` to 1 around (`x`, `y`).

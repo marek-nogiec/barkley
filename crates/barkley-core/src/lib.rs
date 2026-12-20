@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use dispatch::Dispatcher;
-pub use plugin::{Action, Align, Event, Icon, Item, Node, Plugin, Query, TextStyle, View, ViewRequest};
+pub use plugin::{Action, Align, Event, Icon, Item, Node, Plugin, Query, Status, TextStyle, View, ViewRequest};
 pub use settings::Settings;
 
 /// Every plugin in `bundled` (in order), then the user's plugins folder; a

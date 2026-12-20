@@ -16,7 +16,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use barkley_plugin::{Event, Item, Node, Speaker, TextStyle, View, chat};
+use barkley_plugin::{Event, Item, Node, Speaker, Status, TextStyle, View, chat};
 use serde_json::Value;
 
 const ICON: &str = "bubble.left.and.text.bubble.right";
@@ -249,7 +249,7 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
             };
             let item = Item::new(c.title(&t))
                 .subtitle(subtitle)
-                .symbol(ICON)
+                .status(status_dot(&c.status))
                 .verb("Open")
                 .group(&c.project)
                 .enter(&c.terminal);
@@ -264,6 +264,17 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Herdr's agent state as a row's status dot.
+fn status_dot(status: &str) -> Status {
+    match status {
+        "working" => Status::Running,
+        "blocked" => Status::Waiting,
+        "done" => Status::Done,
+        "error" => Status::Error,
+        _ => Status::Idle,
+    }
 }
 
 fn status_tag(status: &str) -> Option<&'static str> {
@@ -875,6 +886,7 @@ mod tests {
         let rows = list(&[chat("w2:p1", "barkley", "blocked", Some("Fix tests"))], "");
         assert_eq!(rows[0].title, "Fix tests");
         assert_eq!(rows[0].group.as_deref(), Some("barkley"));
+        assert_eq!(rows[0].status, Some(Status::Waiting));
         assert_eq!(rows[0].tag.as_deref(), Some("Needs you"));
         assert!(matches!(&rows[0].action, Some(barkley_plugin::Action::Enter { scope, .. }) if scope == "w2:p1"));
     }

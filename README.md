@@ -217,6 +217,7 @@ from inside the plugin folder, and reads JSON from stdout:
 | `verb` | Label next to ↩ on the selected row (default: Open / Copy / Run). |
 | `tag` | Short label at the right edge, e.g. "Current". |
 | `group` | Rows with the same group sit together under a header with its name, e.g. a project. Groups keep the order they first appear in. |
+| `status` | A coloured dot in the icon column (on the icon's corner if there is one): `idle` grey, `running` green and pulsing, `waiting` orange (needs you), `done` blue, `error` red. |
 
 A non-zero exit, invalid JSON or a timeout shows a red error row, and the process group gets killed
 at `timeout_ms`.

@@ -356,6 +356,26 @@ pub struct Item {
     /// e.g. a project. Groups keep the order they first appear in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// A coloured dot in the icon column (or on the icon's corner), e.g. an
+    /// agent's state. Barkley picks the colours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+}
+
+/// What a row's status dot says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Nothing happening: grey.
+    Idle,
+    /// Busy: green, pulsing.
+    Running,
+    /// Needs you (a question, a permission): orange.
+    Waiting,
+    /// Finished, not looked at yet: blue.
+    Done,
+    /// Red.
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,6 +421,11 @@ impl Item {
     }
 
     /// Show this row under a header named `g`, with the other rows of that group.
+    pub fn status(mut self, s: Status) -> Self {
+        self.status = Some(s);
+        self
+    }
+
     pub fn group(mut self, g: impl Into<String>) -> Self {
         self.group = Some(g.into());
         self

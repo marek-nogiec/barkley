@@ -66,6 +66,8 @@ pub struct Item {
     pub tag: Option<String>,
     /// Rows with the same group sit together under a header with this name.
     pub group: Option<String>,
+    /// A status dot (see [`Status`]).
+    pub status: Option<Status>,
     /// Rendered as an error row (e.g. a script plugin failed).
     pub is_error: bool,
 }
@@ -81,6 +83,7 @@ impl Item {
             verb: None,
             tag: None,
             group: None,
+            status: None,
             is_error: false,
         }
     }
@@ -126,7 +129,7 @@ pub trait Plugin: Send + Sync {
     }
 }
 
-pub use barkley_plugin::{Align, Event, TextStyle};
+pub use barkley_plugin::{Align, Event, Status, TextStyle};
 
 /// What the app asks a plugin: the input text, the scope it belongs to, and why.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
