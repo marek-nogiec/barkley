@@ -140,13 +140,15 @@ BARKLEY_CLAUDE_TOOLS = "WebSearch,WebFetch,Read"  # tools it may use without ask
 ### Herdr
 
 `h` lists the Claude Code terminals of the Herdr app, grouped by space (project) in the app's
-order, tagged **Working…**, **Needs you**, **Done** or **Error**. Typing filters them by title,
-space or last reply. Enter opens one: the conversation shows as a chat, refreshed while Claude
-works, and Enter sends what you type with `hc send`. What you send while Claude works waits in
-Barkley and goes when it's free; ↑ or ⌫ in the empty input takes it back to edit. When Claude
-shows a menu (a permission request, "trust this folder?"), the chat shows the question and its
-answers as rows: pick one, or type its number. Barkley moves Claude's cursor there with
-`hc keys` and presses Enter.
+order, with a status dot (working, waiting on you, done). Typing filters them by title and
+space. Enter opens one: the conversation shows as a chat, refreshed while Claude works, and Enter
+sends what you type with `hc send`. What you send while Claude works goes straight to Claude
+Code, which queues it until the turn ends, so the queue doesn't depend on Barkley. ↑ or ⌫ in the
+empty input takes queued messages back to edit: Barkley presses ↑ in Claude's terminal, reads
+the text from its input box, and backspaces the box empty (never Esc or ⌃C, which would stop
+Claude). When Claude shows a menu (a permission request, "trust this folder?"), the chat shows
+the question and its answers as rows: pick one, or press its number. Barkley moves Claude's
+cursor there with `hc keys` and presses Enter. Until it's answered, nothing else is sent.
 
 The transcript comes from Claude Code's session file, found through the terminal's process and
 Claude's own `~/.claude/sessions/<pid>.json`. Older Claude Code versions don't write that, so

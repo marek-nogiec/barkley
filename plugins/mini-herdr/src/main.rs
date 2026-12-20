@@ -40,7 +40,11 @@ struct Outbox {
     sent: Option<Sent>,
     /// Per terminal: sent while Claude was busy, waiting their turn. ↑ takes the
     /// newest back. Saved to disk, so a Barkley restart doesn't lose them.
+    /// Left over from older Barkleys: new messages go to Claude Code's own queue.
     queues: HashMap<String, VecDeque<String>>,
+    /// Per terminal: sent while Claude was working, so held in Claude Code's
+    /// own queue (shown as queued here until Claude takes them).
+    handed: HashMap<String, Vec<(String, Instant)>>,
 }
 
 impl Outbox {
@@ -53,7 +57,7 @@ fn main() {
     // Sends run in the background (`hc send` waits while you're mid-draft in
     // that terminal); their errors show on the next view.
     let failures: Failures = Arc::default();
-    let outbox = Arc::new(Mutex::new(Outbox { sent: None, queues: load_queues() }));
+    let outbox = Arc::new(Mutex::new(Outbox { sent: None, queues: load_queues(), handed: HashMap::new() }));
     send_queued_when_free(Arc::clone(&outbox), Arc::clone(&failures));
     // Finished chats you've opened here: no longer "done" (blue) in the list.
     // Herdr only clears that when you focus the terminal in its window.
@@ -77,9 +81,17 @@ fn main() {
         let message = with_paths(req.query.trim(), &req.files);
         let text = message.as_str();
         let menu = chat.menu();
+        let screen = read_screen(terminal, 0).ok().unwrap_or_default();
         let mut error = failures.lock().ok().and_then(|mut f| f.remove(terminal));
         let mut guard = lock(&outbox);
-        let Outbox { sent, queues } = &mut *guard;
+        let Outbox { sent, queues, handed } = &mut *guard;
+        // Claude Code shows its own queue's hint in the input box; once it's
+        // gone, Claude took what we handed it (a moment's grace for the send).
+        let claude_queued = has_claude_queue(&screen);
+        let handed_here = handed.entry(terminal.to_string()).or_default();
+        if !claude_queued {
+            handed_here.retain(|(_, at)| at.elapsed() < BUSY_AFTER_SEND);
+        }
         let busy = chat.status == "working"
             || sent.as_ref().is_some_and(|s| s.terminal == terminal && s.at.elapsed() < BUSY_AFTER_SEND);
         let before = queues.get(terminal).cloned().unwrap_or_default();
@@ -90,12 +102,35 @@ fn main() {
             error = cycle_mode(terminal).err();
         } else if req.event == Event::Recall {
             recalled = queue.pop_back();
+            if recalled.is_none() && claude_queued {
+                // Claude Code's own queue: ↑ there, then take the text over.
+                let ours: Vec<String> = handed_here.iter().map(|(t, _)| t.clone()).collect();
+                match take_back_queued(terminal, &ours) {
+                    Ok(text) => {
+                        handed_here.clear();
+                        recalled = Some(text);
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
         } else if req.event == Event::Submit && !text.is_empty() {
-            // While Claude shows a menu, what you send picks an answer.
+            // While Claude asks something, the answer comes first: a menu's
+            // number picks it; nothing else is sent until it's answered.
             error = match &menu {
                 Some(menu) => menu.answer(terminal, text).err(),
-                None if busy || !queue.is_empty() => {
+                None if chat.status == "blocked" => {
+                    recalled = Some(text.to_string()); // keep it in the input
+                    Some("Claude is asking something first: answer it in Herdr, then send this.".into())
+                }
+                // Saved from an older Barkley: they go first, in order.
+                None if !queue.is_empty() => {
                     queue.push_back(text.to_string());
+                    None
+                }
+                // Claude Code queues it until the turn ends.
+                None if busy => {
+                    handed_here.push((text.to_string(), Instant::now()));
+                    hand_over(terminal, text, &failures);
                     None
                 }
                 None => {
@@ -111,8 +146,9 @@ fn main() {
             // Claude is free again: the oldest queued message goes now.
             send(terminal, &next, sent, &failures);
         }
-        let view = chat.view(sent, menu, queue, error).key("shift+tab");
-        let screen = read_screen(terminal, 0).ok().unwrap_or_default();
+        let shown: VecDeque<String> = handed_here.iter().map(|(t, _)| t.clone()).chain(queue.iter().cloned()).collect();
+        let mut view = chat.view(sent, menu, &shown, error).key("shift+tab");
+        view.recall |= claude_queued;
         let view = match mode_line(&screen) {
             Some(mode) => view.footer(mode),
             None => view,
@@ -155,7 +191,7 @@ fn send_queued_when_free(outbox: Arc<Mutex<Outbox>>, failures: Failures) {
                 if guard.recently_sent(&terminal) {
                     continue;
                 }
-                let Outbox { sent, queues } = &mut *guard;
+                let Outbox { sent, queues, .. } = &mut *guard;
                 if let Some(next) = queues.get_mut(&terminal).and_then(VecDeque::pop_front) {
                     send(&terminal, &next, sent, &failures);
                     queues.retain(|_, q| !q.is_empty());
@@ -176,6 +212,48 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 type Failures = Arc<Mutex<HashMap<String, String>>>;
 
 /// Send `text` to the terminal in the background; it shows as sent right away.
+/// Send `text` while Claude works: Claude Code queues it (no pending bubble).
+fn hand_over(terminal: &str, text: &str, failures: &Failures) {
+    let (terminal, text, failures) = (terminal.to_string(), text.to_string(), Arc::clone(failures));
+    std::thread::spawn(move || {
+        if let Err(e) = hc(&["send", &terminal, &text])
+            && let Ok(mut f) = failures.lock()
+        {
+            f.insert(terminal, format!("Not sent: {e}"));
+        }
+    });
+}
+
+/// Claude Code's input box says it holds queued messages.
+fn has_claude_queue(screen: &str) -> bool {
+    input_box(screen).is_some_and(|t| t.contains("Press up to edit queued messages"))
+}
+
+/// Take Claude Code's queued messages back: ↑ moves them into its input box,
+/// then as many backspaces as they have characters empty it again (extra ones
+/// do nothing; Esc and ⌃C would interrupt Claude, so neither is used). `ours`:
+/// what Barkley queued there, used when it's what the box shows.
+fn take_back_queued(terminal: &str, ours: &[String]) -> Result<String, String> {
+    hc(&["keys", terminal, "up"])?;
+    std::thread::sleep(Duration::from_millis(300));
+    let screen = read_screen(terminal, 0)?;
+    let shown = input_box(&screen).filter(|t| !t.is_empty()).ok_or("Claude's queue was already sent")?;
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = ours.join("\n");
+    let (text, presses) = if !ours.is_empty() && words(&joined) == words(&shown) {
+        let n = joined.chars().count();
+        (joined, n)
+    } else {
+        // Typed in Herdr: soft-wrapped lines may count a newline too many, which is harmless.
+        let n = shown.chars().count() + shown.lines().count();
+        (shown, n)
+    };
+    let mut args = vec!["keys", terminal];
+    args.extend(std::iter::repeat_n("backspace", presses));
+    hc(&args)?;
+    Ok(text)
+}
+
 fn send(terminal: &str, text: &str, sent: &mut Option<Sent>, failures: &Failures) {
     *sent = Some(Sent { terminal: terminal.into(), text: text.into(), at: Instant::now() });
     let (terminal, text, failures) = (terminal.to_string(), text.to_string(), Arc::clone(failures));
@@ -405,15 +483,35 @@ fn mode_line(screen: &str) -> Option<String> {
 /// The text in Claude Code's input box (`❯ …` between the two rules above
 /// its mode line): a suggested prompt, or Claude's own `Try "…"` hint, unquoted.
 fn suggestion(screen: &str) -> Option<String> {
+    let text = input_box(screen)?.replace('\n', " ");
+    if text.contains("Press up to edit queued messages") {
+        return None;
+    }
+    let text = text.trim();
+    let text = text.strip_prefix("Try \"").and_then(|t| t.strip_suffix('"')).unwrap_or(text);
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The text in Claude Code's input box: between the two rules above its mode
+/// line, after `❯ `, its lines joined with newlines. Empty when the box is.
+fn input_box(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let mode = lines.iter().rposition(|l| l.contains("shift+tab to cycle") || l.contains("for shortcuts"))?;
     let bottom = (mode.saturating_sub(3)..mode).rev().find(|&i| is_rule(lines[i].trim()))?;
-    let top = (bottom.saturating_sub(8)..bottom).rev().find(|&i| is_rule(lines[i].trim()))?;
-    let box_lines: Vec<&str> = lines[top + 1..bottom].iter().map(|l| l.trim()).collect();
-    let text = box_lines.join(" ");
-    let text = text.strip_prefix('❯')?.trim();
-    let text = text.strip_prefix("Try \"").and_then(|t| t.strip_suffix('"')).unwrap_or(text);
-    (!text.is_empty()).then(|| text.to_string())
+    let top = (bottom.saturating_sub(40)..bottom).rev().find(|&i| is_rule(lines[i].trim()))?;
+    let mut out = Vec::new();
+    for (i, line) in lines[top + 1..bottom].iter().enumerate() {
+        // Claude Code sometimes draws a non-breaking space after ❯.
+        let line = line.replace('\u{a0}', " ");
+        let line = line.trim_end();
+        let line = if i == 0 {
+            line.trim_start().strip_prefix('❯')?.strip_prefix(' ').unwrap_or("")
+        } else {
+            line.strip_prefix("  ").unwrap_or(line)
+        };
+        out.push(line.to_string());
+    }
+    Some(out.join("\n").trim_end().to_string())
 }
 
 /// `text` then the dropped files' paths, as a terminal drop types them
@@ -1058,6 +1156,18 @@ mod tests {
         assert!(matches_words("", "anything"));
         assert!(matches_words("jelly lan", "dockerized lan-only jellyfin configs"));
         assert!(!matches_words("jelly barkley", "dockerized lan-only jellyfin configs"));
+    }
+
+    #[test]
+    fn input_box_keeps_lines_and_spots_claudes_queue() {
+        let rule = "─".repeat(40);
+        let mode = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        let screen = format!("x\n{rule}\n❯ queued one\n  queued two\n    indented\n{rule}\n{mode}\n");
+        assert_eq!(input_box(&screen).as_deref(), Some("queued one\nqueued two\n  indented"));
+        let hint = format!("x\n{rule}\n❯\u{a0}Press up to edit queued messages\n{rule}\n{mode}\n");
+        assert!(has_claude_queue(&hint));
+        assert_eq!(suggestion(&hint), None);
+        assert_eq!(input_box(&format!("{rule}\n❯ \n{rule}\n{mode}\n")).as_deref(), Some(""));
     }
 
     #[test]
