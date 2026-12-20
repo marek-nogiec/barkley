@@ -72,11 +72,12 @@ impl Dispatcher {
     }
 
     /// The view of plugin `plugin_id` for input that belongs to its `scope`.
-    pub fn scoped(&self, plugin_id: &str, scope: &str, event: Event, text: &str) -> View {
+    pub fn scoped(&self, plugin_id: &str, scope: &str, event: Event, text: &str, files: &[String]) -> View {
         let Some(plugin) = self.plugin(plugin_id) else {
             return View::error("Plugin isn't loaded", plugin_id);
         };
-        let mut view = plugin.view(&ViewRequest { query: text.to_string(), scope: Some(scope.to_string()), event });
+        let req = ViewRequest { query: text.to_string(), scope: Some(scope.to_string()), event, files: files.to_vec() };
+        let mut view = plugin.view(&req);
         if let Some(items) = view.items_mut() {
             rank(items, text);
         }
@@ -306,8 +307,8 @@ mod tests {
     #[test]
     fn scoped_requests_reach_the_plugin() {
         let d = Dispatcher::new(vec![p("chat", Some("cl"), false, vec![])]);
-        let v = d.scoped("chat", "c1", Event::Submit, "hi");
+        let v = d.scoped("chat", "c1", Event::Submit, "hi", &[]);
         assert!(matches!(&v.above, Some(Node::Text { text, .. }) if text == "Submit Some(\"c1\") hi"), "{v:?}");
-        assert!(d.scoped("missing", "c1", Event::Query, "").items()[0].is_error);
+        assert!(d.scoped("missing", "c1", Event::Query, "", &[]).items()[0].is_error);
     }
 }

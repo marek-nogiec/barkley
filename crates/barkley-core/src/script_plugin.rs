@@ -174,7 +174,13 @@ impl ScriptPlugin {
         let p = slot.as_mut().expect("just set");
 
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
-        let req = proto::Request { id, query: req.query.clone(), scope: req.scope.clone(), event: req.event };
+        let req = proto::Request {
+            id,
+            query: req.query.clone(),
+            scope: req.scope.clone(),
+            event: req.event,
+            files: req.files.clone(),
+        };
         let req = serde_json::to_string(&req).expect("serializes");
         if writeln!(p.stdin, "{req}").and_then(|()| p.stdin.flush()).is_err() {
             stop(slot.take());
@@ -521,7 +527,12 @@ done
         let item = p.query(&Query::parse("c x")).remove(0);
         let id = dir.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(item.action, Action::Enter { plugin: id, scope: "s1".into(), submit: None });
-        let view = p.view(&ViewRequest { query: "hi".into(), scope: Some("s1".into()), event: Event::Submit });
+        let view = p.view(&ViewRequest {
+            query: "hi".into(),
+            scope: Some("s1".into()),
+            event: Event::Submit,
+            ..ViewRequest::default()
+        });
         assert_eq!(
             view.above,
             Some(Node::Text {
@@ -542,7 +553,12 @@ done
             "#!/bin/sh\nprintf '{\"items\":[{\"title\":\"%s %s %s\"}]}' \"$BARKLEY_SCOPE\" \"$BARKLEY_EVENT\" \"$1\"\n";
         let dir = make_plugin("oneshot-scope", "name = \"O\"\nrun = \"./run.sh\"\n", script);
         let p = ScriptPlugin::load(&dir).unwrap();
-        let view = p.view(&ViewRequest { query: "q".into(), scope: Some("s".into()), event: Event::Refresh });
+        let view = p.view(&ViewRequest {
+            query: "q".into(),
+            scope: Some("s".into()),
+            event: Event::Refresh,
+            ..ViewRequest::default()
+        });
         assert_eq!(view.items()[0].title, "s refresh q");
         std::fs::remove_dir_all(dir).unwrap();
     }

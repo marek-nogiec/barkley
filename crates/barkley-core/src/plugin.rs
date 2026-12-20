@@ -137,6 +137,8 @@ pub struct ViewRequest {
     pub query: String,
     pub scope: Option<String>,
     pub event: Event,
+    /// Dropped files (absolute paths), sent with a submit.
+    pub files: Vec<String>,
 }
 
 impl ViewRequest {

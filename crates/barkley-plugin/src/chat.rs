@@ -143,6 +143,8 @@ pub fn queued(text: &str) -> Node {
 
 /// Your message; leading `> ` lines (a reply quoting a block) show as a quote above it.
 pub fn question(text: &str) -> Node {
+    let shown = show_file_names(text);
+    let text = shown.as_str();
     let quoted: Vec<&str> = text.lines().take_while(|l| l.starts_with('>')).collect();
     if quoted.is_empty() {
         return reading(text, false);
@@ -156,6 +158,93 @@ pub fn question(text: &str) -> Node {
         ],
         gap: 6,
     }
+}
+
+/// Marks an attached file's line in a message: "📎 /path/to/file".
+pub const FILE_MARK: &str = "📎 ";
+
+/// `text` with `files` attached, one "📎 path" line each.
+pub fn with_files(text: &str, files: &[String]) -> String {
+    let mut out = text.trim_end().to_string();
+    for f in files {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(FILE_MARK);
+        out.push_str(f);
+    }
+    out
+}
+
+/// A message's text and its attached files, split apart again.
+pub fn split_files(message: &str) -> (String, Vec<String>) {
+    let (files, text): (Vec<&str>, Vec<&str>) = message.lines().partition(|l| l.starts_with(FILE_MARK));
+    let files = files.iter().map(|l| l[FILE_MARK.len()..].trim().to_string()).collect();
+    (text.join("\n").trim_end().to_string(), files)
+}
+
+/// A dropped file, read for sending to a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    /// PNG, JPEG, GIF or WebP, base64-encoded.
+    Image { media_type: &'static str, base64: String },
+    /// Any UTF-8 file, by name.
+    Text { name: String, text: String },
+}
+
+/// Files over this size aren't read.
+pub const MAX_ATTACHMENT: u64 = 5 * 1024 * 1024;
+
+/// Read the file at `path` as an image (by extension) or text; the error says
+/// why it can't be sent.
+pub fn attachment(path: &str) -> Result<Attachment, String> {
+    let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size > MAX_ATTACHMENT {
+        return Err("it's over 5 MB".into());
+    }
+    let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let media_type = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    };
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if let Some(media_type) = media_type {
+        return Ok(Attachment::Image { media_type, base64: base64(&bytes) });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "it isn't text or a PNG, JPEG, GIF or WebP image".to_string())?;
+    Ok(Attachment::Text { name: path.rsplit('/').next().unwrap_or(path).to_string(), text })
+}
+
+/// Standard base64 (with padding).
+pub fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Attached files by name only: the path is noise in a bubble.
+fn show_file_names(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| match l.strip_prefix(FILE_MARK) {
+            Some(path) => format!("{FILE_MARK}{}", path.rsplit('/').next().unwrap_or(path)),
+            None => l.to_string(),
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// A reply as selectable blocks: paragraphs (split on blank lines) and
@@ -264,6 +353,24 @@ mod tests {
         assert!(matches!(&children[0], Node::Text { text, .. } if text == "● **Web Search** rust fonts"));
         assert!(matches!(&children[1], Node::Text { text, .. } if text.ends_with("Did 1 search")));
         assert_eq!(expand_tool("Read", "~/x.rs", None, false, true), Node::spinner(Some("Read ~/x.rs")));
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn files_ride_along_in_the_text() {
+        let files = vec!["/tmp/a b.png".to_string(), "/x/notes.md".to_string()];
+        let msg = with_files("look at these", &files);
+        assert_eq!(msg, "look at these\n📎 /tmp/a b.png\n📎 /x/notes.md");
+        assert_eq!(split_files(&msg), ("look at these".to_string(), files));
+        assert_eq!(question(&msg), reading("look at these\n📎 a b.png\n📎 notes.md", false));
     }
 
     #[test]

@@ -3,27 +3,28 @@
 //! results it grows downward into a rounded panel, Spotlight-style. A plugin's
 //! view can also fill a region above the input: the glass then grows upward.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox,
-    NSBoxType, NSButton, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont,
-    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSGlassEffectViewStyle, NSImage,
-    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreen, NSScrollView,
-    NSTableCellView, NSTableColumn, NSTableRowView, NSTableView, NSTableViewStyle, NSTextAlignment, NSTextField,
-    NSView, NSViewBoundsDidChangeNotification, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAnimatablePropertyContainer, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType, NSButton, NSColor,
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSEventType,
+    NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
+    NSPasteboardTypeFileURL, NSScreen, NSScrollView, NSTableCellView, NSTableColumn, NSTableRowView, NSTableView,
+    NSTableViewStyle, NSTextAlignment, NSTextField, NSView, NSViewBoundsDidChangeNotification,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CALayer;
 
 use barkley_core::{Action, Icon, Item, Node, Status, View};
 
-use crate::anim;
 use crate::controller::{self, Controller};
 use crate::render::{self, Region};
+use crate::{anim, attach};
 
 /// Width of the glass panel.
 pub const WIDTH: f64 = 680.0;
@@ -53,6 +54,11 @@ const FIELD_TEXT_MAX: f64 = 190.0;
 /// The plugin pill left of the query.
 const PILL_H: f64 = 30.0;
 const PILL_PAD: f64 = 12.0;
+/// The expanded input's header strip, and the icon and pill in it.
+const STRIP_H: f64 = 32.0;
+const ICON_SMALL: f64 = 15.0;
+const PILL_H_SMALL: f64 = 20.0;
+const PILL_PAD_SMALL: f64 = 8.0;
 
 /// Horizontal inset of the selection pill inside the panel.
 const PILL_INSET: f64 = 10.0;
@@ -136,9 +142,38 @@ define_class!(
             true
         }
     }
+
+    unsafe impl NSObjectProtocol for FlippedView {}
+
+    // Only the panel's content registers for drags: files dropped there are
+    // attached to the next message in a chat.
+    unsafe impl NSDraggingDestination for FlippedView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            Self::drop_operation(sender)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            Self::drop_operation(sender)
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            controller::drop_files(attach::dragged_files(sender))
+        }
+    }
 );
 
 impl FlippedView {
+    fn drop_operation(sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        if controller::accepts_files() && !attach::dragged_files(sender).is_empty() {
+            NSDragOperation::Copy
+        } else {
+            NSDragOperation::None
+        }
+    }
+
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         unsafe { msg_send![super(Self::alloc(mtm).set_ivars(())), initWithFrame: frame] }
     }
@@ -268,7 +303,7 @@ pub struct PanelUi {
     glass: Retained<NSGlassEffectView>,
     content: Retained<FlippedView>,
     /// Magnifier + field; sits under the `above` region.
-    bar: Retained<NSView>,
+    bar: Retained<FlippedView>,
     separator_above: Retained<Hairline>,
     separator_below: Retained<Hairline>,
     results: Retained<NSScrollView>,
@@ -282,6 +317,15 @@ pub struct PanelUi {
     pill_label: Retained<NSTextField>,
     /// Right edge of the bar: spins while the view says it's busy.
     busy: Retained<objc2_app_kit::NSProgressIndicator>,
+    /// The magnifier left of the field (small, in the header strip, when expanded).
+    search_icon: Retained<NSImageView>,
+    /// Expanded input (more than one line, or files attached): a tinted strip
+    /// across the top holds the icon and the pill, so the text gets the full width.
+    strip: Retained<NSBox>,
+    /// Under the text: the dropped files as chips, on a rounded tray.
+    tray: Retained<FlippedView>,
+    tray_bg: Retained<NSBox>,
+    chips: RefCell<Vec<Retained<attach::Chip>>>,
     /// Window height (the screen's visible height).
     win_h: Cell<f64>,
     /// Over the bottom of `above` once you've scrolled up: jumps back down.
@@ -340,16 +384,21 @@ impl PanelUi {
         glass.setContentView(Some(&content));
 
         // Search row.
-        let bar = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, FIELD_H)));
+        // Flipped: everything in it is placed from the top (`arrange_bar`).
+        let bar = FlippedView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, FIELD_H)));
         content.addSubview(&bar);
-        if let Some(icon) = symbol("magnifyingglass", 22.0, unsafe { NSFontWeightMedium }) {
-            let iv = NSImageView::imageViewWithImage(&icon, mtm);
-            iv.setFrame(NSRect::new(NSPoint::new(24.0, (FIELD_H - 28.0) / 2.0), NSSize::new(28.0, 28.0)));
-            iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-            // Stays on the first line as the bar grows.
-            iv.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
-            bar.addSubview(&iv);
-        }
+        let strip = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
+        strip.setBoxType(NSBoxType::Custom);
+        strip.setBorderWidth(0.0);
+        strip.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.05));
+        strip.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        strip.setHidden(true);
+        bar.addSubview(&strip);
+        let icon = symbol("magnifyingglass", 22.0, unsafe { NSFontWeightMedium }).expect("SF Symbol magnifyingglass");
+        let search_icon = NSImageView::imageViewWithImage(&icon, mtm);
+        search_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        search_icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        bar.addSubview(&search_icon);
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(mtm),
             NSRect::new(
@@ -370,7 +419,6 @@ impl PanelUi {
             cell.setWraps(true);
             cell.setScrollable(false);
         }
-        field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         // SAFETY: delegate is weak; the controller lives for the whole process.
         unsafe { field.setDelegate(Some(ProtocolObject::from_ref(controller))) };
         bar.addSubview(&field);
@@ -416,7 +464,6 @@ impl PanelUi {
             NSRect::new(NSPoint::new(WIDTH - 24.0 - 18.0, (FIELD_H - 18.0) / 2.0), NSSize::new(18.0, 18.0)),
         );
         unsafe { busy.stopAnimation(None) };
-        busy.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         bar.addSubview(&busy);
 
         let pill = NSBox::initWithFrame(
@@ -430,11 +477,26 @@ impl PanelUi {
         pill.setContentViewMargins(NSSize::new(0.0, 0.0));
         pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         pill.setHidden(true);
-        pill.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         let pill_label = label(mtm, "", 17.0, NSRect::ZERO);
         pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
         pill.addSubview(&pill_label);
         bar.addSubview(&pill);
+
+        let tray = FlippedView::new(mtm, NSRect::ZERO);
+        let tray_bg = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
+        tray_bg.setBoxType(NSBoxType::Custom);
+        tray_bg.setBorderWidth(0.0);
+        tray_bg.setCornerRadius(12.0);
+        tray_bg.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.05));
+        tray_bg.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        tray.addSubview(&tray_bg);
+        tray.setHidden(true);
+        bar.addSubview(&tray);
+
+        // Files dropped anywhere on the panel land in the tray; the field
+        // would otherwise take them as text.
+        content.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+        field.unregisterDraggedTypes();
 
         let (above, below) = (Region::new(mtm), Region::new(mtm));
         content.addSubview(&above.scroll);
@@ -483,6 +545,11 @@ impl PanelUi {
             pill,
             pill_label,
             busy,
+            search_icon,
+            strip,
+            tray,
+            tray_bg,
+            chips: RefCell::new(Vec::new()),
             win_h: Cell::new(WINDOW_H_FALLBACK),
             to_bottom,
         };
@@ -539,47 +606,123 @@ impl PanelUi {
 
     /// Show `label` as a pill left of the field (input pinned to a plugin), or hide it.
     pub fn set_pill(&self, label: Option<&str>) {
-        let (field_y, field_h) = (self.field.frame().origin.y, self.field.frame().size.height);
-        let field_w = |x: f64| WIDTH - x - 24.0 - 18.0 - 8.0;
-        let Some(text) = label else {
-            self.pill.setHidden(true);
-            self.field.setFrame(NSRect::new(NSPoint::new(FIELD_X, field_y), NSSize::new(field_w(FIELD_X), field_h)));
-            return;
-        };
-        self.pill_label.setStringValue(&NSString::from_str(text));
-        let text_w = self.pill_label.cell().map_or(80.0, |c| c.cellSize().width).ceil();
-        let w = text_w + 2.0 * PILL_PAD;
-        let pill_y = self.bar.frame().size.height - (FIELD_H + PILL_H) / 2.0;
-        self.pill.setFrame(NSRect::new(NSPoint::new(FIELD_X, pill_y), NSSize::new(w, PILL_H)));
-        let label_h = 22.0;
-        self.pill_label
-            .setFrame(NSRect::new(NSPoint::new(PILL_PAD, (PILL_H - label_h) / 2.0), NSSize::new(text_w, label_h)));
-        self.pill.setHidden(false);
-        let x = FIELD_X + w + 10.0;
-        self.field.setFrame(NSRect::new(NSPoint::new(x, field_y), NSSize::new(field_w(x), field_h)));
+        self.pill.setHidden(label.is_none());
+        if let Some(text) = label {
+            self.pill_label.setStringValue(&NSString::from_str(text));
+        }
         self.fit_field(false);
     }
 
-    /// Grow or shrink the bar to fit the field's text (up to ~6 lines).
-    pub fn fit_field(&self, animate: bool) {
-        let width = self.field.frame().size.width;
-        let mut text_h = self.field.cell().map_or(FIELD_TEXT_H, |c| {
+    /// Show `files` as chips in the tray under the text (none: no tray).
+    pub fn set_files(&self, mtm: MainThreadMarker, files: &[String]) {
+        for chip in self.chips.borrow_mut().drain(..) {
+            chip.removeFromSuperview();
+        }
+        let chips: Vec<_> = files.iter().enumerate().map(|(i, f)| attach::Chip::new(mtm, f, i)).collect();
+        for chip in &chips {
+            self.tray.addSubview(chip);
+        }
+        *self.chips.borrow_mut() = chips;
+        self.fit_field(false);
+    }
+
+    /// The field's text height at `width`, from one line up to ~6.
+    fn text_height(&self, width: f64) -> f64 {
+        let mut h = self.field.cell().map_or(FIELD_TEXT_H, |c| {
             c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(width, 1.0e6))).height.ceil()
         });
         // Measuring ignores a trailing newline, but the caret sits on that empty line.
         if self.field.stringValue().to_string().ends_with('\n')
             && let Some(font) = self.field.font()
         {
-            text_h += (font.ascender() - font.descender() + font.leading()).ceil();
+            h += (font.ascender() - font.descender() + font.leading()).ceil();
         }
-        let bar = FIELD_H + text_h.clamp(FIELD_TEXT_H, FIELD_TEXT_MAX) - FIELD_TEXT_H;
+        h.clamp(FIELD_TEXT_H, FIELD_TEXT_MAX)
+    }
+
+    /// Lay the bar out for its text, pill and files, and grow or shrink it.
+    /// One line and no files: icon, pill and text in a row. Otherwise
+    /// (expanded): a header strip with a small icon and pill, the text the
+    /// full width under it, then the files.
+    pub fn fit_field(&self, _animate: bool) {
+        let pinned = !self.pill.isHidden();
+        let pill_text_w = || self.pill_label.cell().map_or(80.0, |c| c.cellSize().width).ceil();
+        let right = 24.0 + 18.0 + 8.0;
+
+        // Whether the text fits on one line beside the icon and the pill.
+        self.pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
+        let pill_w = pill_text_w() + 2.0 * PILL_PAD;
+        let row_x = if pinned { FIELD_X + pill_w + 10.0 } else { FIELD_X };
+        let one_line = self.text_height(WIDTH - row_x - right) <= FIELD_TEXT_H;
+        let expanded = !one_line || !self.chips.borrow().is_empty();
+        self.strip.setHidden(!expanded);
+
+        let (bar, field_frame) = if expanded {
+            let label_h = 16.0;
+            self.pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
+            let w = pill_text_w() + 2.0 * PILL_PAD_SMALL;
+            self.pill.setCornerRadius(PILL_H_SMALL / 2.0);
+            self.pill.setFrame(NSRect::new(
+                NSPoint::new(24.0 + ICON_SMALL + 8.0, (STRIP_H - PILL_H_SMALL) / 2.0),
+                NSSize::new(w, PILL_H_SMALL),
+            ));
+            self.pill_label.setFrame(NSRect::new(
+                NSPoint::new(PILL_PAD_SMALL, (PILL_H_SMALL - label_h) / 2.0),
+                NSSize::new(w - 2.0 * PILL_PAD_SMALL, label_h),
+            ));
+            self.search_icon.setFrame(NSRect::new(
+                NSPoint::new(24.0, (STRIP_H - ICON_SMALL) / 2.0),
+                NSSize::new(ICON_SMALL, ICON_SMALL),
+            ));
+            self.busy.setFrame(NSRect::new(
+                NSPoint::new(WIDTH - 24.0 - 16.0, (STRIP_H - 16.0) / 2.0),
+                NSSize::new(16.0, 16.0),
+            ));
+            self.strip.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, STRIP_H)));
+
+            let text_w = WIDTH - 48.0;
+            let text_h = self.text_height(text_w);
+            let field = NSRect::new(NSPoint::new(24.0, STRIP_H + 10.0), NSSize::new(text_w, text_h));
+            let mut bottom = STRIP_H + 10.0 + text_h + 10.0;
+            let chips = self.chips.borrow();
+            if chips.is_empty() {
+                self.tray.setHidden(true);
+            } else {
+                let tray_w = WIDTH - 32.0;
+                let tray_h = attach::flow(&chips, tray_w, 8.0);
+                let frame = NSRect::new(NSPoint::new(16.0, bottom + 4.0), NSSize::new(tray_w, tray_h));
+                self.tray.setFrame(frame);
+                self.tray_bg.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
+                self.tray.setHidden(false);
+                bottom += 4.0 + tray_h + 12.0;
+            }
+            (bottom, field)
+        } else {
+            self.pill.setCornerRadius(PILL_H / 2.0);
+            self.pill
+                .setFrame(NSRect::new(NSPoint::new(FIELD_X, (FIELD_H - PILL_H) / 2.0), NSSize::new(pill_w, PILL_H)));
+            self.pill_label.setFrame(NSRect::new(
+                NSPoint::new(PILL_PAD, (PILL_H - 22.0) / 2.0),
+                NSSize::new(pill_w - 2.0 * PILL_PAD, 22.0),
+            ));
+            self.search_icon.setFrame(NSRect::new(NSPoint::new(24.0, (FIELD_H - 28.0) / 2.0), NSSize::new(28.0, 28.0)));
+            self.busy.setFrame(NSRect::new(
+                NSPoint::new(WIDTH - 24.0 - 18.0, (FIELD_H - 18.0) / 2.0),
+                NSSize::new(18.0, 18.0),
+            ));
+            self.tray.setHidden(true);
+            let field = NSRect::new(
+                NSPoint::new(row_x, (FIELD_H - FIELD_TEXT_H) / 2.0),
+                NSSize::new(WIDTH - row_x - right, FIELD_TEXT_H),
+            );
+            (FIELD_H, field)
+        };
+        self.field.setFrame(field_frame);
         let layout = self.layout.get();
-        if layout.bar == bar {
-            return;
+        if layout.bar != bar {
+            // Not animated: the field editor has to match the field's new size at once.
+            self.apply(Layout { bar, ..layout }, false);
         }
-        // Not animated: the field editor has to match the field's new size at once.
-        let _ = animate;
-        self.apply(Layout { bar, ..layout }, false);
         // The field editor (and its clip view) don't follow the field's resize.
         if let Some(editor) = self.field.currentEditor() {
             let bounds = self.field.bounds();
@@ -589,7 +732,10 @@ impl PanelUi {
                 clip.setFrame(rect);
             }
             editor.setFrameSize(NSSize::new(rect.size.width, editor.frame().size.height.max(rect.size.height)));
+            editor.scrollRectToVisible(editor.bounds());
             editor.scrollRangeToVisible(editor.selectedRange());
+            // The field editor takes dropped files as text; the panel wants them.
+            editor.unregisterDraggedTypes();
         }
     }
 

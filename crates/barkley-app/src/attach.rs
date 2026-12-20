@@ -1,0 +1,179 @@
+//! Files dropped on the input: reading them off a drag, and the chips that
+//! show them in the tray under the text (✕ on hover removes one).
+
+use std::cell::{Cell, OnceCell};
+use std::path::Path;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSBox, NSBoxType, NSButton, NSColor, NSDraggingInfo, NSEvent, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSPasteboardTypeFileURL, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
+
+use crate::controller;
+
+/// A chip's height, and the gap between chips (and rows of them).
+pub const CHIP_H: f64 = 26.0;
+pub const CHIP_GAP: f64 = 6.0;
+const THUMB: f64 = 20.0;
+const CLOSE: f64 = 15.0;
+const NAME_MAX_W: f64 = 180.0;
+
+/// The file paths on a drag, if it carries files.
+pub fn dragged_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String> {
+    let pb = sender.draggingPasteboard();
+    let Some(items) = pb.pasteboardItems() else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
+        .filter_map(|url| NSURL::URLWithString(&url))
+        .filter_map(|url| url.path())
+        .map(|p| p.to_string())
+        .collect()
+}
+
+pub struct ChipIvars {
+    index: Cell<usize>,
+    close: OnceCell<Retained<NSButton>>,
+}
+
+define_class!(
+    // SAFETY: NSView has no subclassing requirements; no Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BarkleyChip"]
+    #[ivars = ChipIvars]
+    /// One dropped file: thumbnail or icon, name, and ✕ while hovered.
+    pub struct Chip;
+
+    impl Chip {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _e: &NSEvent) {
+            self.show_close(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _e: &NSEvent) {
+            self.show_close(false);
+        }
+
+        #[unsafe(method(removeChip:))]
+        fn remove_chip(&self, _sender: Option<&AnyObject>) {
+            controller::remove_file(self.ivars().index.get());
+        }
+    }
+);
+
+impl Chip {
+    fn show_close(&self, on: bool) {
+        if let Some(b) = self.ivars().close.get() {
+            b.setHidden(!on);
+        }
+    }
+
+    /// A chip for `path`, the `index`th file, at its natural width.
+    pub fn new(mtm: MainThreadMarker, path: &str, index: usize) -> Retained<Self> {
+        let name = Path::new(path).file_name().map_or(path.into(), |n| n.to_string_lossy().into_owned());
+        let label = NSTextField::labelWithString(&NSString::from_str(&name), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        label.setTextColor(Some(&NSColor::labelColor()));
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        let name_w = label.cell().map_or(80.0, |c| c.cellSize().width).ceil().min(NAME_MAX_W);
+        let width = 4.0 + THUMB + 6.0 + name_w + 6.0 + CLOSE + 5.0;
+
+        let this = Self::alloc(mtm).set_ivars(ChipIvars { index: Cell::new(index), close: OnceCell::new() });
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(width, CHIP_H));
+        let chip: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+
+        let bg = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::ZERO, frame.size));
+        bg.setBoxType(NSBoxType::Custom);
+        bg.setBorderWidth(0.0);
+        bg.setCornerRadius(8.0);
+        bg.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.09));
+        bg.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        chip.addSubview(&bg);
+
+        let thumb = NSImageView::imageViewWithImage(&preview(path), mtm);
+        thumb.setFrame(NSRect::new(NSPoint::new(4.0, (CHIP_H - THUMB) / 2.0), NSSize::new(THUMB, THUMB)));
+        thumb.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        thumb.setWantsLayer(true);
+        if let Some(layer) = thumb.layer() {
+            layer.setCornerRadius(4.0);
+            layer.setMasksToBounds(true);
+        }
+        chip.addSubview(&thumb);
+
+        label.setFrame(NSRect::new(NSPoint::new(4.0 + THUMB + 6.0, (CHIP_H - 16.0) / 2.0), NSSize::new(name_w, 16.0)));
+        chip.addSubview(&label);
+
+        if let Some(x) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("xmark.circle.fill"),
+            Some(&NSString::from_str("Remove")),
+        ) {
+            let close =
+                unsafe { NSButton::buttonWithImage_target_action(&x, Some(&chip), Some(sel!(removeChip:)), mtm) };
+            close.setBordered(false);
+            close.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            close.setFrame(NSRect::new(
+                NSPoint::new(width - CLOSE - 5.0, (CHIP_H - CLOSE) / 2.0),
+                NSSize::new(CLOSE, CLOSE),
+            ));
+            close.setHidden(true);
+            chip.addSubview(&close);
+            let _ = chip.ivars().close.set(close);
+        }
+
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(&chip),
+                None,
+            )
+        };
+        chip.addTrackingArea(&area);
+        chip
+    }
+}
+
+/// An image's own picture, else the file's Finder icon.
+fn preview(path: &str) -> Retained<NSImage> {
+    let image_ext = ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"];
+    let is_image = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| image_ext.contains(&e.to_lowercase().as_str()));
+    let ns = NSString::from_str(path);
+    is_image
+        .then(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &ns))
+        .flatten()
+        .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&ns))
+}
+
+/// Lay `chips` out left to right in rows `width` wide, starting at `inset`;
+/// returns the height they take (0 with none).
+pub fn flow(chips: &[Retained<Chip>], width: f64, inset: f64) -> f64 {
+    let (mut x, mut y) = (inset, inset);
+    for chip in chips {
+        let w = chip.frame().size.width.min(width - 2.0 * inset);
+        if x > inset && x + w > width - inset {
+            x = inset;
+            y += CHIP_H + CHIP_GAP;
+        }
+        chip.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, CHIP_H)));
+        x += w + CHIP_GAP;
+    }
+    if chips.is_empty() { 0.0 } else { y + CHIP_H + inset }
+}

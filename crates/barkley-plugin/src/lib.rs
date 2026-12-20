@@ -58,6 +58,9 @@ pub struct Request {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Event::is_query")]
     pub event: Event,
+    /// With [`Event::Submit`]: files you dropped on the input, as absolute paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// Why Barkley is asking.
@@ -503,7 +506,13 @@ pub fn run_view(mut f: impl FnMut(&Request) -> View) {
     if std::env::var_os("BARKLEY_PERSISTENT").is_some_and(|v| v == "1") {
         serve_view(std::io::stdin().lock(), std::io::stdout().lock(), f);
     } else {
-        let req = Request { id: 0, query: query(), scope: std::env::var("BARKLEY_SCOPE").ok(), event: Event::Query };
+        let req = Request {
+            id: 0,
+            query: query(),
+            scope: std::env::var("BARKLEY_SCOPE").ok(),
+            event: Event::Query,
+            files: Vec::new(),
+        };
         let out = Output::from(f(&req));
         println!("{}", serde_json::to_string(&out).expect("view serializes"));
     }

@@ -16,7 +16,8 @@ pub enum Source {
     /// The search field, routed by keyword or to every plugin.
     Search(String),
     /// Input that belongs to a plugin's scope.
-    Scoped { plugin: String, scope: String, event: Event, text: String },
+    /// `files`: dropped files sent with a submit.
+    Scoped { plugin: String, scope: String, event: Event, text: String, files: Vec<String> },
 }
 
 impl Source {
@@ -29,6 +30,7 @@ impl Source {
                 scope: scope.clone(),
                 event: Event::Refresh,
                 text: text.clone(),
+                files: Vec::new(),
             },
         }
     }
@@ -45,7 +47,9 @@ pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>
         }
         let view = match &source {
             Source::Search(text) => dispatcher.search(text),
-            Source::Scoped { plugin, scope, event, text } => dispatcher.scoped(plugin, scope, *event, text),
+            Source::Scoped { plugin, scope, event, text, files } => {
+                dispatcher.scoped(plugin, scope, *event, text, files)
+            }
         };
         if current.load(Ordering::SeqCst) != token {
             return;

@@ -44,6 +44,7 @@ System Settings → General → Login Items.
 | ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
 | ← on an empty input in a chat | back to the plugin's list |
 | ← on an empty input in a plugin's list | out to plain search |
+| Drop files on the panel in a chat | attached to your next message, shown as chips under the text (✕ on hover removes one) |
 | ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
@@ -336,6 +337,9 @@ sends `"event": "query"` and Enter, with no row selected, `"event": "submit"`. `
 on the action sends that text straight away. A view's `scope` moves the input to another scope, e.g.
 from `"new"` to the conversation the plugin just created. Requests look like
 `{"id": 8, "query": "…", "scope": "c1", "event": "submit"}`; refreshes use `"event": "refresh"`.
+Files dropped on the panel come with the submit as `"files": ["/abs/path", …]`;
+`barkley_plugin::chat` has helpers to carry them in a message (`with_files`, `split_files`) and to
+read one for a model (`attachment`: an image as base64, or text).
 Scopes need persistent mode to keep state; one-shot plugins get `$BARKLEY_SCOPE` and `$BARKLEY_EVENT`.
 `barkley_plugin::run_view` handles both modes. The [Claude](plugins/claude) plugin is a full example.
 

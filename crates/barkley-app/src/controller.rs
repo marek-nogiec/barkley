@@ -51,6 +51,8 @@ pub struct Ivars {
     quote: RefCell<Option<String>>,
     /// Set while the input is pinned to a plugin; a scope is always inside a pin.
     pin: RefCell<Option<Pin>>,
+    /// Files dropped on the input (absolute paths), sent with the next submit.
+    files: RefCell<Vec<String>>,
     /// Bumped on every request; answers and refreshes for older tokens are dropped.
     token: Arc<AtomicU64>,
 }
@@ -241,6 +243,7 @@ impl Controller {
             command_held: Cell::new(false),
             scope: RefCell::new(None),
             pin: RefCell::new(None),
+            files: RefCell::new(Vec::new()),
             quote: RefCell::new(None),
             token: Arc::new(AtomicU64::new(0)),
         });
@@ -442,14 +445,14 @@ impl Controller {
             Some(text) => (Event::Submit, text),
             None => (Event::Query, String::new()),
         };
-        self.request(Source::Scoped { plugin, scope, event, text });
+        self.request(Source::Scoped { plugin, scope, event, text, files: Vec::new() });
     }
 
     /// Enter in a scope: send the field's text to its plugin.
     fn submit(&self) {
         let ui = self.ui();
         let mut text = ui.field.stringValue().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && self.ivars().files.borrow().is_empty() {
             return;
         }
         let Some((plugin, scope)) = self.scope_ids() else { return };
@@ -460,7 +463,9 @@ impl Controller {
         }
         self.set_quote(None);
         self.set_field("");
-        self.request(Source::Scoped { plugin, scope, event: Event::Submit, text });
+        let files = std::mem::take(&mut *self.ivars().files.borrow_mut());
+        self.files_changed();
+        self.request(Source::Scoped { plugin, scope, event: Event::Submit, text, files });
     }
 
     /// ↑ takes queued text back: the view offers it, the input is empty and
@@ -475,7 +480,7 @@ impl Controller {
     /// Ask the plugin for its last queued text; its answer puts it in the input.
     fn recall(&self) {
         let Some((plugin, scope)) = self.scope_ids() else { return };
-        self.request(Source::Scoped { plugin, scope, event: Event::Recall, text: String::new() });
+        self.request(Source::Scoped { plugin, scope, event: Event::Recall, text: String::new(), files: Vec::new() });
     }
 
     fn scope_ids(&self) -> Option<(String, String)> {
@@ -495,8 +500,8 @@ impl Controller {
         if let Some(delay) = refresh {
             // Same token: any newer request cancels the refresh.
             let source = match (source.refresh(), self.scope_ids()) {
-                (Source::Scoped { event, text, .. }, Some((plugin, scope))) => {
-                    Source::Scoped { plugin, scope, event, text }
+                (Source::Scoped { event, text, files, .. }, Some((plugin, scope))) => {
+                    Source::Scoped { plugin, scope, event, text, files }
                 }
                 (other, _) => other,
             };
@@ -512,11 +517,48 @@ impl Controller {
             return;
         }
         self.set_quote(None);
+        if !self.ivars().files.borrow().is_empty() {
+            self.ivars().files.borrow_mut().clear();
+            self.files_changed();
+        }
         if self.ivars().pin.borrow().as_ref().is_some_and(|p| p.keyword.is_empty()) {
             self.set_pin(None);
         }
         self.set_field("");
         self.query_changed();
+    }
+
+    /// Files dropped on the panel: attached to the next message, in a chat
+    /// only (elsewhere there's nothing to send them with).
+    fn drop_files(&self, paths: Vec<String>) -> bool {
+        if self.ivars().scope.borrow().is_none() || paths.is_empty() {
+            return false;
+        }
+        {
+            let mut files = self.ivars().files.borrow_mut();
+            for p in paths {
+                if !files.contains(&p) {
+                    files.push(p);
+                }
+            }
+        }
+        self.files_changed();
+        self.ui().panel.makeFirstResponder(Some(&self.ui().field));
+        true
+    }
+
+    fn remove_file(&self, index: usize) {
+        let removed = {
+            let mut files = self.ivars().files.borrow_mut();
+            (index < files.len()).then(|| files.remove(index))
+        };
+        if removed.is_some() {
+            self.files_changed();
+        }
+    }
+
+    fn files_changed(&self) {
+        self.ui().set_files(self.mtm(), &self.ivars().files.borrow());
     }
 
     fn set_pin(&self, pin: Option<Pin>) {
@@ -643,7 +685,7 @@ impl Controller {
     fn query_changed(&self) {
         let text = self.ui().field.stringValue().to_string();
         if let Some((plugin, scope)) = self.scope_ids() {
-            return self.request(Source::Scoped { plugin, scope, event: Event::Query, text });
+            return self.request(Source::Scoped { plugin, scope, event: Event::Query, text, files: Vec::new() });
         }
         if self.ivars().pin.borrow().is_none() && self.try_pin(&text) {
             return self.query_changed();
@@ -825,6 +867,14 @@ impl Controller {
             std::process::exit(1);
         }
         self.run_row(0);
+        // `BARKLEY_SMOKE_FILES=a,b`: attach these as if dropped; `BARKLEY_SMOKE_TEXT`: type this.
+        if let Ok(files) = std::env::var("BARKLEY_SMOKE_FILES") {
+            self.drop_files(files.split(',').map(str::to_string).collect());
+        }
+        if let Ok(text) = std::env::var("BARKLEY_SMOKE_TEXT") {
+            self.set_field(&text);
+            self.ui().fit_field(false);
+        }
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
                 let ui = c.ui();
@@ -1069,6 +1119,19 @@ fn shift_held() -> bool {
 }
 
 /// ⌃C: empty the input, like a shell. False when it's already empty.
+/// Whether the panel takes a drop of files now (only inside a chat).
+pub fn accepts_files() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.ivars().scope.borrow().is_some()))
+}
+
+pub fn drop_files(paths: Vec<String>) -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.drop_files(paths)))
+}
+
+pub fn remove_file(index: usize) {
+    with(|c| c.remove_file(index));
+}
+
 pub fn clear_input() -> bool {
     CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.clear_input()))
 }

@@ -2,6 +2,7 @@
 
 mod actions;
 mod anim;
+mod attach;
 mod bridge;
 mod controller;
 mod edit_menu;

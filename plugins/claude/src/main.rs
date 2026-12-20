@@ -13,7 +13,9 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use barkley_plugin::{Event, Item, Node, Speaker, TextStyle, View, chat};
-use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent};
+use claude_codes::io::{
+    ContentBlock, ContentDelta, ImageBlock, ImageSource, ImageSourceType, MediaType, StreamEvent, TextBlock,
+};
 use claude_codes::{ClaudeInput, ClaudeOutput, SyncClient};
 
 const SYSTEM_PROMPT: &str = "You are Claude, answering in Barkley, a small macOS launcher panel. \
@@ -34,7 +36,9 @@ fn main() {
         let Some(scope) = req.scope.as_deref() else {
             return View::list(list(&convs, &req.query)).placeholder("Ask Claude…");
         };
-        let text = req.query.trim();
+        // Dropped files ride in the message as "📎 path" lines (see `input`).
+        let message = chat::with_files(req.query.trim(), &req.files);
+        let text = message.as_str();
         let submit = req.event == Event::Submit && !text.is_empty();
         if scope == NEW {
             if !submit {
@@ -62,6 +66,51 @@ fn main() {
                 .above(Node::styled("This conversation has ended. Start a new one with cl.", TextStyle::Error)),
         }
     });
+}
+
+/// What Claude gets for a message: its text, with attached images as images
+/// and small text files inline (it has no tool to read files itself).
+fn input(message: &str) -> ClaudeInput {
+    let (text, files) = chat::split_files(message);
+    let mut input = ClaudeInput::user_message_without_session(text.clone());
+    if files.is_empty() {
+        return input;
+    }
+    let mut blocks = Vec::new();
+    let mut notes = Vec::new();
+    for path in &files {
+        match attachment(path) {
+            Ok(block) => blocks.push(block),
+            Err(why) => notes.push(format!("(Couldn't attach {path}: {why})")),
+        }
+    }
+    let text = [text, notes.join("\n")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+    if !text.is_empty() {
+        blocks.push(ContentBlock::Text(TextBlock { text, citations: Vec::new() }));
+    }
+    if let ClaudeInput::User(m) = &mut input {
+        m.message.content = blocks;
+    }
+    input
+}
+
+/// A dropped file as a content block for Claude.
+fn attachment(path: &str) -> Result<ContentBlock, String> {
+    Ok(match chat::attachment(path)? {
+        chat::Attachment::Image { media_type, base64 } => {
+            let media_type = match media_type {
+                "image/png" => MediaType::Png,
+                "image/jpeg" => MediaType::Jpeg,
+                "image/gif" => MediaType::Gif,
+                _ => MediaType::Webp,
+            };
+            let source = ImageSource { source_type: ImageSourceType::Base64, media_type, data: base64 };
+            ContentBlock::Image(ImageBlock { source })
+        }
+        chat::Attachment::Text { name, text } => {
+            ContentBlock::Text(TextBlock { text: format!("{name}:\n```\n{text}\n```"), citations: Vec::new() })
+        }
+    })
 }
 
 /// `cl` alone: the conversations, newest first. `cl <text>`: a row that asks
@@ -183,7 +232,7 @@ impl Conv {
     /// calls (and their results) between them.
     fn turn(&self, client: &mut SyncClient, text: String) -> Result<(), String> {
         let mut current = self.push(Message::said(Role::Assistant, ""));
-        let stream = client.query_stream(ClaudeInput::user_message_without_session(text)).map_err(|e| e.to_string())?;
+        let stream = client.query_stream(input(&text)).map_err(|e| e.to_string())?;
         let mut done = false;
         for out in stream {
             match out.map_err(|e| e.to_string())? {
@@ -450,6 +499,18 @@ mod tests {
             error: None,
         };
         Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), wake })
+    }
+
+    #[test]
+    fn attached_text_file_goes_inline() {
+        let dir = std::env::temp_dir().join(format!("barkley-cl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.md");
+        std::fs::write(&path, "hello").unwrap();
+        let msg = chat::with_files("read this", &[path.to_string_lossy().into_owned()]);
+        let json = serde_json::to_string(&input(&msg)).unwrap();
+        assert!(json.contains("notes.md:\\n```\\nhello"), "{json}");
+        assert!(json.contains("read this"), "{json}");
     }
 
     #[test]

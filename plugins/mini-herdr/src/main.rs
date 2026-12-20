@@ -74,7 +74,8 @@ fn main() {
                 .above(Node::styled("This chat has ended. Type h to see the others.", TextStyle::Error))
                 .placeholder("Reply…");
         };
-        let text = req.query.trim();
+        let message = with_paths(req.query.trim(), &req.files);
+        let text = message.as_str();
         let menu = chat.menu();
         let mut error = failures.lock().ok().and_then(|mut f| f.remove(terminal));
         let mut guard = lock(&outbox);
@@ -361,6 +362,13 @@ fn save_queues(queues: &HashMap<String, VecDeque<String>>) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = serde_json::to_string(queues).map(|json| std::fs::write(path, json));
+}
+
+/// `text` then the dropped files' paths, as a terminal drop types them
+/// (spaces escaped): Claude Code picks images up from their paths.
+fn with_paths(text: &str, files: &[String]) -> String {
+    let paths: Vec<String> = files.iter().map(|f| f.replace(' ', "\\ ")).collect();
+    [text.to_string(), paths.join(" ")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// Remember the open chat if it's finished; show finished chats you've opened
@@ -979,6 +987,13 @@ mod tests {
         let screen = "⏺ Done.\n\n· Channeling… (11s · ↓ 925 tokens)      │\n  ⎿ Tip: use /plan\n────\n❯ \n";
         assert_eq!(spinner_line(screen).as_deref(), Some("Channeling… (11s · ↓ 925 tokens)"));
         assert_eq!(spinner_line("❯ hello…\n• a list item"), None);
+    }
+
+    #[test]
+    fn dropped_files_follow_the_text_as_paths() {
+        let files = vec!["/tmp/a b.png".to_string(), "/x/y.rs".to_string()];
+        assert_eq!(with_paths("see", &files), r"see /tmp/a\ b.png /x/y.rs");
+        assert_eq!(with_paths("", &files[1..]), "/x/y.rs");
     }
 
     #[test]
