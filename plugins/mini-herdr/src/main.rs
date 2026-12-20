@@ -8,7 +8,7 @@
 //! process and Claude's `~/.claude/sessions/<pid>.json`. Without one (older
 //! Claude Code), the chat shows the terminal instead.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -42,13 +42,17 @@ fn main() {
     let failures: Failures = Arc::default();
     // Per terminal: sent while Claude was busy, waiting their turn. ↑ takes the newest back.
     let mut queues: HashMap<String, VecDeque<String>> = HashMap::new();
+    // Finished chats you've opened here: no longer "done" (blue) in the list.
+    // Herdr only clears that when you focus the terminal in its window.
+    let mut seen: HashSet<String> = HashSet::new();
     barkley_plugin::run_view(|req| {
-        let chats = match load_chats() {
+        let mut chats = match load_chats() {
             Ok(c) => c,
             Err(e) => {
                 return View::list(vec![Item::new("Can't reach Herdr").subtitle(e).symbol("exclamationmark.triangle")]);
             }
         };
+        mark_seen(&mut chats, &mut seen, req.scope.as_deref());
         let Some(terminal) = req.scope.as_deref() else {
             return View::list(list(&chats, &req.query)).placeholder("Filter chats…");
         };
@@ -247,16 +251,12 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
                 (None, true) => format!("{} · {}", capitalized(&c.status), c.terminal),
                 (None, false) => reply,
             };
-            let item = Item::new(c.title(&t))
+            Item::new(c.title(&t))
                 .subtitle(subtitle)
                 .status(status_dot(&c.status))
                 .verb("Open")
                 .group(&c.project)
-                .enter(&c.terminal);
-            match status_tag(&c.status) {
-                Some(tag) => item.tag(tag),
-                None => item,
-            }
+                .enter(&c.terminal)
         })
         .collect()
 }
@@ -264,6 +264,19 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Remember the open chat if it's finished; show finished chats you've opened
+/// as idle. A chat leaves `seen` once it's no longer done, so its next finished
+/// turn shows again.
+fn mark_seen(chats: &mut [Chat], seen: &mut HashSet<String>, open: Option<&str>) {
+    seen.retain(|t| chats.iter().any(|c| c.terminal == *t && c.status == "done"));
+    if let Some(open) = open.filter(|o| chats.iter().any(|c| c.terminal == *o && c.status == "done")) {
+        seen.insert(open.to_string());
+    }
+    for c in chats.iter_mut().filter(|c| c.status == "done" && seen.contains(&c.terminal)) {
+        c.status = "idle".into();
+    }
 }
 
 /// Herdr's agent state as a row's status dot.
@@ -274,16 +287,6 @@ fn status_dot(status: &str) -> Status {
         "done" => Status::Done,
         "error" => Status::Error,
         _ => Status::Idle,
-    }
-}
-
-fn status_tag(status: &str) -> Option<&'static str> {
-    match status {
-        "working" => Some("Working…"),
-        "blocked" => Some("Needs you"),
-        "done" => Some("Done"),
-        "error" => Some("Error"),
-        _ => None,
     }
 }
 
@@ -882,12 +885,25 @@ mod tests {
     }
 
     #[test]
+    fn opened_finished_chats_show_idle_until_the_next_turn() {
+        let mut seen = HashSet::new();
+        let mut chats = vec![chat("t1", "p", "done", None), chat("t2", "p", "done", None)];
+        mark_seen(&mut chats, &mut seen, Some("t1"));
+        assert_eq!((chats[0].status.as_str(), chats[1].status.as_str()), ("idle", "done"));
+        // It works again, then finishes: blue again.
+        mark_seen(&mut [chat("t1", "p", "working", None)], &mut seen, None);
+        let mut chats = vec![chat("t1", "p", "done", None)];
+        mark_seen(&mut chats, &mut seen, None);
+        assert_eq!(chats[0].status, "done");
+    }
+
+    #[test]
     fn rows_carry_group_status_and_enter_the_terminal() {
         let rows = list(&[chat("w2:p1", "barkley", "blocked", Some("Fix tests"))], "");
         assert_eq!(rows[0].title, "Fix tests");
         assert_eq!(rows[0].group.as_deref(), Some("barkley"));
         assert_eq!(rows[0].status, Some(Status::Waiting));
-        assert_eq!(rows[0].tag.as_deref(), Some("Needs you"));
+        assert_eq!(rows[0].tag, None, "the status dot says it");
         assert!(matches!(&rows[0].action, Some(barkley_plugin::Action::Enter { scope, .. }) if scope == "w2:p1"));
     }
 

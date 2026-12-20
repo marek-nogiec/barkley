@@ -57,6 +57,8 @@ const PILL_PAD: f64 = 12.0;
 /// Horizontal inset of the selection pill inside the panel.
 const PILL_INSET: f64 = 10.0;
 const ICON: f64 = 30.0;
+/// A status dot without an icon.
+const DOT: f64 = 9.0;
 
 define_class!(
     // SAFETY: NSPanel has no subclassing requirements; no Drop impl.
@@ -869,8 +871,10 @@ pub fn make_cell(
         h.setTextColor(Some(&NSColor::secondaryLabelColor()));
         cell.addSubview(&h);
     }
-    // Icon column is always reserved so titles line up across rows.
-    let text_x = icon_x + ICON + 14.0;
+    // Icon column is always reserved so titles line up across rows; a status
+    // dot alone needs only a narrow one.
+    let dot_only = item.icon.is_none() && item.status.is_some();
+    let text_x = if dot_only { icon_x + DOT + 12.0 } else { icon_x + ICON + 14.0 };
     let right = width - PILL_INSET - 14.0;
 
     if let Some(image) = item.icon.as_ref().and_then(icon_image) {
@@ -881,14 +885,10 @@ pub fn make_cell(
         iv.setContentTintColor(Some(&tint));
         cell.addSubview(&iv);
     }
-    if let Some(status) = item.status {
-        // Alone it fills the icon column; with an icon it sits on its corner.
-        let (d, center) = if item.icon.is_some() {
-            (9.0, NSPoint::new(icon_x + ICON - 4.0, (ROW_H - ICON) / 2.0 + 4.0))
-        } else {
-            (10.0, NSPoint::new(icon_x + ICON / 2.0, ROW_H / 2.0))
-        };
-        cell.addSubview(&status_dot(mtm, status, d, center));
+    if let Some(status) = item.status.filter(|_| item.icon.is_some()) {
+        // With an icon, the dot sits on its corner.
+        let center = NSPoint::new(icon_x + ICON - 4.0, (ROW_H - ICON) / 2.0 + 4.0);
+        cell.addSubview(&status_dot(mtm, status, 9.0, center));
     }
 
     // Accessory first, so the text knows how much room is left.
@@ -919,7 +919,7 @@ pub fn make_cell(
     }
     let text_w = (text_right - text_x).max(40.0);
 
-    let title = label(mtm, &item.title, 17.0, NSRect::new(NSPoint::new(text_x, 28.0), NSSize::new(text_w, 22.0)));
+    let title = label(mtm, &item.title, 17.0, NSRect::new(NSPoint::new(text_x, 26.0), NSSize::new(text_w, 22.0)));
     if item.is_error {
         title.setTextColor(Some(&NSColor::systemRedColor()));
     }
@@ -928,11 +928,17 @@ pub fn make_cell(
 
     if !item.subtitle.is_empty() {
         let subtitle =
-            label(mtm, &item.subtitle, 13.0, NSRect::new(NSPoint::new(text_x, 9.0), NSSize::new(text_w, 18.0)));
+            label(mtm, &item.subtitle, 13.0, NSRect::new(NSPoint::new(text_x, 7.0), NSSize::new(text_w, 18.0)));
         subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
         cell.addSubview(&subtitle);
     } else {
         title.setFrameOrigin(NSPoint::new(text_x, (ROW_H - 22.0) / 2.0));
+    }
+    if let Some(status) = item.status.filter(|_| dot_only) {
+        // Alone, the dot lines up with the title.
+        let t = title.frame();
+        let center = NSPoint::new(icon_x + DOT / 2.0, t.origin.y + t.size.height / 2.0);
+        cell.addSubview(&status_dot(mtm, status, DOT, center));
     }
     Some(cell)
 }
