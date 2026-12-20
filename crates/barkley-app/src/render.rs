@@ -36,9 +36,11 @@ const CODE_X: f64 = 10.0;
 const CODE_Y: f64 = 8.0;
 /// Text in a quote starts this far right of its bar.
 const QUOTE_INSET: f64 = 12.0;
-/// How far a selected block's highlight reaches past it.
-const HL_X: f64 = 8.0;
-const HL_Y: f64 = 4.0;
+/// A selected block's bar: its width and gap to the block.
+const HL_W: f64 = 3.0;
+const HL_GAP: f64 = 10.0;
+/// Room kept above and below a block scrolled into view.
+const HL_Y: f64 = 8.0;
 
 define_class!(
     // SAFETY: NSView has no subclassing requirements; no Drop impl.
@@ -165,9 +167,11 @@ impl Region {
         let i = i.filter(|&i| i < blocks.len());
         self.selected.set(i);
         if let Some(b) = i.map(|i| &blocks[i]) {
-            b.highlight.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.18));
+            b.highlight.setFillColor(&NSColor::controlAccentColor());
             if scroll {
-                b.view.scrollRectToVisible(b.highlight.frame());
+                let size = b.view.frame().size;
+                let around = NSRect::new(NSPoint::new(0.0, -HL_Y), NSSize::new(size.width, size.height + 2.0 * HL_Y));
+                b.view.scrollRectToVisible(around);
             }
         }
     }
@@ -302,11 +306,9 @@ fn selectable_block(mtm: MainThreadMarker, built: Built, text: &str, blocks: &mu
     let wrap = Flipped::new(mtm, built.size);
     // The highlight reaches past the element, so the wrapper must not clip.
     wrap.setClipsToBounds(false);
-    let frame = NSRect::new(
-        NSPoint::new(-HL_X, -HL_Y),
-        NSSize::new(built.size.width + 2.0 * HL_X, built.size.height + 2.0 * HL_Y),
-    );
-    let highlight = rounded_box(mtm, frame, 8.0, &NSColor::clearColor());
+    // A slim bar in the margin, left of the element.
+    let frame = NSRect::new(NSPoint::new(-HL_GAP - HL_W, 0.0), NSSize::new(HL_W, built.size.height));
+    let highlight = rounded_box(mtm, frame, HL_W / 2.0, &NSColor::clearColor());
     wrap.addSubview(&highlight);
     wrap.addSubview(&built.view);
     let view: Retained<NSView> = Retained::into_super(wrap);
