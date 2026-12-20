@@ -1,10 +1,10 @@
 name = "Herdr"
-# `h` lists the Claude chats running in herdr, grouped by project; Enter opens one to chat.
+# `h` lists the Claude Code terminals of the Herdr app, grouped by space; Enter opens one to chat.
 keyword = "h"
 run = "./barkley-mini-herdr"
-# Remembers what you just sent until the transcript shows it.
+# Keeps queued messages and background sends between requests.
 persistent = true
 
-# Talks to the `herdr` CLI. Override in config.toml, e.g.:
+# Talks to the Herdr app's CLIs (`hc`, `herdr-app`) in ~/.local/bin. Override in config.toml, e.g.:
 # [plugin.mini-herdr.env]
-# BARKLEY_HERDR_BIN = "/path/to/herdr"
+# BARKLEY_HERDR_BIN_DIR = "/path/to/dir"

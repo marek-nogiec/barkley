@@ -1,17 +1,19 @@
-//! mini-herdr: the Claude chats running in herdr, grouped by project like
-//! herdr's sidebar. Enter opens one: its transcript as a chat, and what you
-//! type goes to it with `herdr agent prompt`.
+//! mini-herdr: the Claude Code terminals of the Herdr app, grouped by space
+//! (project) in the app's order. Enter opens one: its transcript as a chat,
+//! and what you type goes to it with `hc send`. Claude's menus (permission
+//! requests, "trust this folder?") show as rows to answer with `hc keys`.
 //!
 //! Transcripts come from Claude Code's session files
-//! (`~/.claude/projects/<dir>/<session>.jsonl`), found through the session
-//! herdr reports for the pane, or Claude's `~/.claude/sessions/<pid>.json`.
-//! When neither exists (older Claude Code), the chat shows the terminal.
+//! (`~/.claude/projects/<dir>/<session>.jsonl`), found through the terminal's
+//! process and Claude's `~/.claude/sessions/<pid>.json`. Without one (older
+//! Claude Code), the chat shows the terminal instead.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use barkley_plugin::{Event, Item, Node, Speaker, TextStyle, View, chat};
@@ -28,49 +30,54 @@ const SENT_GRACE: Duration = Duration::from_secs(20);
 
 /// A message sent from Barkley that the transcript doesn't show yet.
 struct Sent {
-    pane: String,
+    terminal: String,
     text: String,
     at: Instant,
 }
 
 fn main() {
     let mut sent: Option<Sent> = None;
-    // Per pane: sent while Claude was busy, waiting their turn. ↑ takes the newest back.
+    // Sends run in the background (`hc send` waits while you're mid-draft in
+    // that terminal); their errors show on the next view.
+    let failures: Failures = Arc::default();
+    // Per terminal: sent while Claude was busy, waiting their turn. ↑ takes the newest back.
     let mut queues: HashMap<String, VecDeque<String>> = HashMap::new();
     barkley_plugin::run_view(|req| {
-        let snapshot = match herdr(&["api", "snapshot"]) {
-            Ok(v) => v,
+        let chats = match load_chats() {
+            Ok(c) => c,
             Err(e) => {
-                return View::list(vec![Item::new("Can't reach herdr").subtitle(e).symbol("exclamationmark.triangle")]);
+                return View::list(vec![Item::new("Can't reach Herdr").subtitle(e).symbol("exclamationmark.triangle")]);
             }
         };
-        let chats = chats(&snapshot["result"]["snapshot"]);
-        let Some(pane) = req.scope.as_deref() else {
+        let Some(terminal) = req.scope.as_deref() else {
             return View::list(list(&chats, &req.query)).placeholder("Filter chats…");
         };
-        let Some(chat) = chats.into_iter().find(|c| c.pane == pane) else {
+        let Some(chat) = chats.into_iter().find(|c| c.terminal == terminal) else {
             return View::default()
                 .above(Node::styled("This chat has ended. Type h to see the others.", TextStyle::Error))
                 .placeholder("Reply…");
         };
         let text = req.query.trim();
-        let queue = queues.entry(pane.to_string()).or_default();
-        let mut error = None;
+        let queue = queues.entry(terminal.to_string()).or_default();
+        let mut error = failures.lock().ok().and_then(|mut f| f.remove(terminal));
         let mut recalled = None;
         let menu = chat.menu();
         let busy = chat.status == "working"
-            || sent.as_ref().is_some_and(|s| s.pane == pane && s.at.elapsed() < BUSY_AFTER_SEND);
+            || sent.as_ref().is_some_and(|s| s.terminal == terminal && s.at.elapsed() < BUSY_AFTER_SEND);
         if req.event == Event::Recall {
             recalled = queue.pop_back();
         } else if req.event == Event::Submit && !text.is_empty() {
             // While Claude shows a menu, what you send picks an answer.
             error = match &menu {
-                Some(menu) => menu.answer(pane, text).err(),
+                Some(menu) => menu.answer(terminal, text).err(),
                 None if busy || !queue.is_empty() => {
                     queue.push_back(text.to_string());
                     None
                 }
-                None => send(pane, text, &mut sent).err(),
+                None => {
+                    send(terminal, text, &mut sent, &failures);
+                    None
+                }
             };
         } else if !busy
             && menu.is_none()
@@ -78,7 +85,7 @@ fn main() {
             && let Some(next) = queue.pop_front()
         {
             // Claude is free again: the oldest queued message goes now.
-            error = send(pane, &next, &mut sent).err();
+            send(terminal, &next, &mut sent, &failures);
         }
         let view = chat.view(&mut sent, menu, queue, error);
         match recalled {
@@ -88,24 +95,34 @@ fn main() {
     });
 }
 
-/// How long after sending Claude counts as busy, before herdr has seen it start.
+/// How long after sending Claude counts as busy, before Herdr has seen it start.
 const BUSY_AFTER_SEND: Duration = Duration::from_secs(3);
 
-fn send(pane: &str, text: &str, sent: &mut Option<Sent>) -> Result<(), String> {
-    herdr(&["agent", "prompt", pane, text])?;
-    *sent = Some(Sent { pane: pane.into(), text: text.into(), at: Instant::now() });
-    Ok(())
+/// Why a background send failed, by terminal.
+type Failures = Arc<Mutex<HashMap<String, String>>>;
+
+/// Send `text` to the terminal in the background; it shows as sent right away.
+fn send(terminal: &str, text: &str, sent: &mut Option<Sent>, failures: &Failures) {
+    *sent = Some(Sent { terminal: terminal.into(), text: text.into(), at: Instant::now() });
+    let (terminal, text, failures) = (terminal.to_string(), text.to_string(), Arc::clone(failures));
+    std::thread::spawn(move || {
+        if let Err(e) = hc(&["send", &terminal, &text])
+            && let Ok(mut f) = failures.lock()
+        {
+            f.insert(terminal, format!("Not sent: {e}"));
+        }
+    });
 }
 
-/// One Claude running in a herdr pane.
+/// One Claude Code running in a Herdr terminal.
 #[derive(Debug, Clone, PartialEq)]
 struct Chat {
-    pane: String,
-    /// The project it's grouped under: the repo, or the workspace's name.
+    terminal: String,
+    /// The space it's grouped under, e.g. "barkley".
     project: String,
     status: String,
-    /// What herdr shows for the pane, e.g. Claude's terminal title.
-    herdr_title: Option<String>,
+    /// The terminal's title, e.g. Claude's name for the session.
+    terminal_title: Option<String>,
     session: Option<Session>,
 }
 
@@ -116,47 +133,57 @@ struct Session {
     name: Option<String>,
 }
 
-/// The Claude panes of a herdr snapshot, in workspace order.
-fn chats(snap: &Value) -> Vec<Chat> {
+/// The Claude terminals, in the app's space order.
+fn load_chats() -> Result<Vec<Chat>, String> {
+    let ls = hc(&["ls"])?;
+    Ok(chats(&ls, &space_order(), |t| hc(&["get", t]).ok()))
+}
+
+/// Claude Code terminals of `hc ls`, grouped by space (the part of `where`
+/// before " / "), spaces in `order`. `get` looks up one terminal (`hc get`).
+fn chats(ls: &Value, order: &[String], get: impl Fn(&str) -> Option<Value>) -> Vec<Chat> {
     let empty = Vec::new();
-    let workspaces = snap["workspaces"].as_array().unwrap_or(&empty);
-    let project = |ws: &str| {
-        workspaces.iter().find(|w| w["workspace_id"] == ws).map(|w| {
-            let repo = w["worktree"]["repo_name"].as_str().filter(|s| !s.is_empty());
-            repo.or(w["label"].as_str()).unwrap_or(ws).to_string()
-        })
-    };
-    let order = |ws: &str| workspaces.iter().position(|w| w["workspace_id"] == ws).unwrap_or(usize::MAX);
-    let mut out: Vec<(usize, Chat)> = snap["agents"]
+    let mut out: Vec<(usize, usize, Chat)> = ls["terminals"]
         .as_array()
         .unwrap_or(&empty)
         .iter()
-        .filter(|a| a["agent"] == "claude")
-        .filter_map(|a| {
-            let pane = a["pane_id"].as_str()?.to_string();
-            let ws = a["workspace_id"].as_str().unwrap_or_default();
-            let title = ["title", "terminal_title_stripped"]
-                .iter()
-                .find_map(|k| a[*k].as_str().map(clean_title).filter(|t| !t.is_empty()));
+        .enumerate()
+        .filter(|(_, t)| t["agent"] == "claude-code" && t["state"] == "live")
+        .filter_map(|(i, t)| {
+            let terminal = t["address"].as_str()?.to_string();
+            let space = t["where"].as_str().and_then(|w| w.split(" / ").next()).filter(|s| !s.is_empty());
+            let folder = t["cwd"].as_str().and_then(|c| Path::new(c).file_name()).and_then(|n| n.to_str());
+            let project = space.or(folder).unwrap_or(&terminal).to_string();
+            let details = get(&terminal);
+            let title = details.as_ref().and_then(|d| d["title"].as_str()).map(clean_title).filter(|t| !t.is_empty());
+            let pid = details.as_ref().and_then(|d| d["foreground"]["pid"].as_u64());
+            let rank = order.iter().position(|s| *s == project).unwrap_or(usize::MAX);
             let chat = Chat {
-                project: project(ws).unwrap_or_else(|| ws.to_string()),
-                status: a["agent_status"].as_str().unwrap_or("unknown").to_string(),
-                herdr_title: title,
-                session: session(&pane, &a["agent_session"]),
-                pane,
+                project,
+                status: t["status"].as_str().unwrap_or("idle").to_string(),
+                terminal_title: title,
+                session: pid.and_then(session),
+                terminal,
             };
-            Some((order(ws), chat))
+            Some((rank, i, chat))
         })
         .collect();
-    out.sort_by_key(|(o, _)| *o);
-    out.into_iter().map(|(_, c)| c).collect()
+    out.sort_by_key(|(rank, i, _)| (*rank, *i));
+    out.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// The app's space names, top to bottom. Empty when the app isn't running.
+fn space_order() -> Vec<String> {
+    let Ok(ls) = run_json("herdr-app", &["ls"]) else { return Vec::new() };
+    let spaces = ls["spaces"].as_array().cloned().unwrap_or_default();
+    spaces.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect()
 }
 
 /// `h` alone: every chat. `h <text>`: those whose title, project or last
 /// reply contains it (case-insensitive).
 fn list(chats: &[Chat], query: &str) -> Vec<Item> {
     if chats.is_empty() {
-        return vec![Item::new("No Claude chats in herdr").subtitle("Start Claude in a herdr pane").symbol(ICON)];
+        return vec![Item::new("No Claude chats in Herdr").subtitle("Start Claude in a Herdr terminal").symbol(ICON)];
     }
     let needle = query.trim().to_lowercase();
     chats
@@ -167,12 +194,16 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
                 || [c.title(t), c.project.clone(), t.last_reply()].iter().any(|s| s.to_lowercase().contains(&needle))
         })
         .map(|(c, t)| {
-            // Without a reply yet, the pane tells same-titled chats apart.
+            // Without a reply yet, the terminal tells same-titled chats apart.
             let reply = t.last_reply();
             let subtitle =
-                if reply.is_empty() { format!("{} · pane {}", capitalized(&c.status), c.pane) } else { reply };
-            let item =
-                Item::new(c.title(&t)).subtitle(subtitle).symbol(ICON).verb("Open").group(&c.project).enter(&c.pane);
+                if reply.is_empty() { format!("{} · {}", capitalized(&c.status), c.terminal) } else { reply };
+            let item = Item::new(c.title(&t))
+                .subtitle(subtitle)
+                .symbol(ICON)
+                .verb("Open")
+                .group(&c.project)
+                .enter(&c.terminal);
             match status_tag(&c.status) {
                 Some(tag) => item.tag(tag),
                 None => item,
@@ -191,6 +222,7 @@ fn status_tag(status: &str) -> Option<&'static str> {
         "working" => Some("Working…"),
         "blocked" => Some("Needs you"),
         "done" => Some("Done"),
+        "error" => Some("Error"),
         _ => None,
     }
 }
@@ -199,7 +231,7 @@ impl Chat {
     fn title(&self, t: &Transcript) -> String {
         let name = self.session.as_ref().and_then(|s| s.name.clone());
         name.or_else(|| t.title.clone())
-            .or_else(|| self.herdr_title.clone())
+            .or_else(|| self.terminal_title.clone())
             .or_else(|| t.messages.iter().find(|m| m.0 == Speaker::User).map(|m| chat::summary(&m.1)))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| format!("Claude in {}", self.project))
@@ -221,23 +253,23 @@ impl Chat {
         } else {
             nodes.push(Node::styled(
                 "This Claude doesn't say where its transcript is, so here's its terminal. \
-                 Updating Claude Code, or `herdr integration install claude`, fixes that.",
+                 Restarting it with a current Claude Code fixes that.",
                 TextStyle::Secondary,
             ));
-            if let Ok(screen) = read_screen(&self.pane, "recent-unwrapped", 60) {
+            if let Ok(screen) = read_screen(&self.terminal, 60) {
                 nodes.push(Node::code(screen).selectable());
             }
         }
         // Show what was just sent until the transcript has it.
         let shown = |s: &Sent| {
-            s.pane != self.pane
+            s.terminal != self.terminal
                 || s.at.elapsed() > SENT_GRACE
                 || transcript.messages.iter().rev().any(|(f, t)| *f == Speaker::User && t.trim() == s.text.trim())
         };
         if sent.as_ref().is_some_and(shown) {
             *sent = None;
         }
-        let pending = sent.as_ref().filter(|s| s.pane == self.pane);
+        let pending = sent.as_ref().filter(|s| s.terminal == self.terminal);
         if let Some(s) = pending {
             nodes.push(Node::message(Speaker::User, &s.text));
         }
@@ -252,8 +284,8 @@ impl Chat {
             ));
         } else if self.status == "blocked" {
             // Blocked on something that isn't a menu we can read: show the screen.
-            nodes.push(Node::styled("Claude is asking you something. Answer it in herdr:", TextStyle::Secondary));
-            if let Ok(screen) = read_screen(&self.pane, "visible", 30) {
+            nodes.push(Node::styled("Claude is asking you something. Answer it in Herdr:", TextStyle::Secondary));
+            if let Ok(screen) = read_screen(&self.terminal, 0) {
                 nodes.push(Node::code(screen.trim_end()).selectable());
             }
         } else if working {
@@ -270,18 +302,18 @@ impl Chat {
             .recall(!queue.is_empty())
             .refresh_ms(if fast { REFRESH_WORKING_MS } else { REFRESH_IDLE_MS });
         match menu {
-            Some(m) => View { below: View::list(m.rows(&self.pane)).below, ..view }.placeholder("Answer number…"),
+            Some(m) => View { below: View::list(m.rows(&self.terminal)).below, ..view }.placeholder("Answer number…"),
             None if !queue.is_empty() => view.placeholder("Reply… (↑ edits the queued message)"),
             None => view.placeholder("Reply…"),
         }
     }
 
-    /// The menu Claude shows in this pane right now, if any.
+    /// The menu Claude shows in this terminal right now, if any.
     fn menu(&self) -> Option<Menu> {
         if self.status == "working" {
             return None;
         }
-        read_screen(&self.pane, "visible", 60).ok().and_then(|s| Menu::parse(&s))
+        read_screen(&self.terminal, 0).ok().and_then(|s| Menu::parse(&s))
     }
 }
 
@@ -381,14 +413,16 @@ impl Menu {
     }
 
     /// One row per option; picking it sends its number back as a submit.
-    fn rows(&self, pane: &str) -> Vec<Item> {
+    fn rows(&self, terminal: &str) -> Vec<Item> {
         self.options
             .iter()
             .enumerate()
             .map(|(i, label)| {
                 let n = i + 1;
-                let item =
-                    Item::new(label).symbol(format!("{n}.circle")).verb("Answer").enter_and_submit(pane, n.to_string());
+                let item = Item::new(label)
+                    .symbol(format!("{n}.circle"))
+                    .verb("Answer")
+                    .enter_and_submit(terminal, n.to_string());
                 if i == self.cursor { item.tag("Current") } else { item }
             })
             .collect()
@@ -396,19 +430,19 @@ impl Menu {
 
     /// Pick option `text` (its number): arrow keys from the cursor, then Enter,
     /// so it doesn't matter how the menu treats typed digits.
-    fn answer(&self, pane: &str, text: &str) -> Result<(), String> {
+    fn answer(&self, terminal: &str, text: &str) -> Result<(), String> {
         let n = self.options.len();
         let pick = text.trim().parse::<usize>().ok().filter(|k| (1..=n).contains(k));
         let Some(pick) = pick else {
             return Err(format!("Claude is waiting for an answer: type 1–{n}, or pick one below."));
         };
-        let mut args = vec!["pane", "send-keys", pane];
+        let mut args = vec!["keys", terminal];
         let target = pick - 1;
         let (key, steps) =
             if target >= self.cursor { ("down", target - self.cursor) } else { ("up", self.cursor - target) };
         args.extend(std::iter::repeat_n(key, steps));
         args.push("enter");
-        herdr(&args).map(|_| ())
+        hc(&args).map(|_| ())
     }
 }
 
@@ -509,30 +543,17 @@ fn clean_title(t: &str) -> String {
     t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string()
 }
 
-/// The session file of the Claude in `pane`: the one herdr reports, else the
-/// one Claude Code records for its process.
-fn session(pane: &str, reported: &Value) -> Option<Session> {
+/// The session file of the Claude Code process `pid`, from the record it
+/// keeps in `~/.claude/sessions/<pid>.json`.
+fn session(pid: u64) -> Option<Session> {
     let projects = home().join(".claude/projects");
-    match (reported["kind"].as_str(), reported["value"].as_str()) {
-        (Some("path"), Some(p)) => return Some(Session { path: PathBuf::from(p), name: None }),
-        (Some("id"), Some(id)) => {
-            if let Some(path) = find_session_file(&projects, id) {
-                return Some(Session { path, name: None });
-            }
-        }
-        _ => {}
-    }
-    let info = herdr(&["pane", "process-info", "--pane", pane]).ok()?;
-    let procs = info["result"]["process_info"]["foreground_processes"].as_array()?.clone();
-    procs.iter().filter_map(|p| p["pid"].as_u64()).find_map(|pid| {
-        let file = std::fs::read_to_string(home().join(format!(".claude/sessions/{pid}.json"))).ok()?;
-        let meta: Value = serde_json::from_str(&file).ok()?;
-        let id = meta["sessionId"].as_str()?;
-        let cwd = meta["cwd"].as_str().unwrap_or_default();
-        let guess = projects.join(project_dir_name(cwd)).join(format!("{id}.jsonl"));
-        let path = if guess.is_file() { guess } else { find_session_file(&projects, id)? };
-        Some(Session { path, name: meta["name"].as_str().map(str::to_string) })
-    })
+    let file = std::fs::read_to_string(home().join(format!(".claude/sessions/{pid}.json"))).ok()?;
+    let meta: Value = serde_json::from_str(&file).ok()?;
+    let id = meta["sessionId"].as_str()?;
+    let cwd = meta["cwd"].as_str().unwrap_or_default();
+    let guess = projects.join(project_dir_name(cwd)).join(format!("{id}.jsonl"));
+    let path = if guess.is_file() { guess } else { find_session_file(&projects, id)? };
+    Some(Session { path, name: meta["name"].as_str().map(str::to_string) })
 }
 
 /// Claude Code's folder name for a working directory: every other character as `-`.
@@ -556,44 +577,45 @@ fn tail(path: &Path, bytes: u64) -> std::io::Result<String> {
     Ok(if start > 0 { text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default() } else { text })
 }
 
-fn read_screen(pane: &str, source: &str, lines: u32) -> Result<String, String> {
+/// The terminal's text: the visible screen (`lines` 0) or that much history too.
+fn read_screen(terminal: &str, lines: u32) -> Result<String, String> {
     let lines = lines.to_string();
     // Plain text, not JSON.
-    match herdr(&["agent", "read", pane, "--source", source, "--lines", &lines])? {
+    match hc(&["read", terminal, "--lines", &lines])? {
         Value::String(text) => Ok(text.trim_end().to_string()),
         other => Ok(other.to_string()),
     }
 }
 
-/// Run `herdr <args>` and parse its JSON. Errors carry herdr's message.
-fn herdr(args: &[&str]) -> Result<Value, String> {
-    let bin = herdr_bin().ok_or("herdr not found. Install it, or set BARKLEY_HERDR_BIN.")?;
-    let out = Command::new(&bin).args(args).output().map_err(|e| format!("can't run herdr: {e}"))?;
+fn hc(args: &[&str]) -> Result<Value, String> {
+    run_json("hc", args)
+}
+
+/// Run one of Herdr's CLIs and parse its JSON (plain text stays a string).
+/// Errors carry its message.
+fn run_json(tool: &str, args: &[&str]) -> Result<Value, String> {
+    let bin =
+        find_bin(tool).ok_or(format!("{tool} not found. Install the Herdr app, or set BARKLEY_HERDR_BIN_DIR."))?;
+    let out = Command::new(&bin).args(args).output().map_err(|e| format!("can't run {tool}: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = serde_json::from_str::<Value>(&err)
             .ok()
             .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-            .unwrap_or_else(|| err.lines().last().unwrap_or("herdr failed").to_string());
+            .unwrap_or_else(|| err.lines().last().unwrap_or("failed").to_string());
         return Err(msg);
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     Ok(serde_json::from_str(&stdout).unwrap_or(Value::String(stdout.into_owned())))
 }
 
-fn herdr_bin() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("BARKLEY_HERDR_BIN").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
+/// Herdr's CLIs live in `~/.local/bin`, put there by the app.
+fn find_bin(tool: &str) -> Option<PathBuf> {
+    let dirs = std::env::var_os("BARKLEY_HERDR_BIN_DIR").map(PathBuf::from).into_iter();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain([
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-            home().join(".local/bin"),
-            home().join(".cargo/bin"),
-        ])
-        .map(|dir| dir.join("herdr"))
+    dirs.chain(std::env::split_paths(&path))
+        .chain([home().join(".local/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
+        .map(|dir| dir.join(tool))
         .find(|p| p.is_file())
 }
 
@@ -606,41 +628,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn snapshot() -> Value {
-        json!({
-            "workspaces": [
-                {"workspace_id": "w1", "label": "home"},
-                {"workspace_id": "w2", "label": "feature-x", "worktree": {"repo_name": "barkley"}},
-            ],
-            "agents": [
-                {"pane_id": "w2:p1", "workspace_id": "w2", "agent": "claude", "agent_status": "working", "title": "✳ Fix tests"},
-                {"pane_id": "w1:p1", "workspace_id": "w1", "agent": "claude", "agent_status": "idle"},
-                {"pane_id": "w1:p2", "workspace_id": "w1", "agent": "codex", "agent_status": "idle"},
-            ],
-        })
+    fn ls() -> Value {
+        json!({"terminals": [
+            {"address": "t2", "agent": "claude-code", "state": "live", "status": "working", "where": "barkley / agents", "cwd": "/w/barkley"},
+            {"address": "t1", "agent": "claude-code", "state": "live", "status": "idle", "where": "home / 1", "cwd": "/Users/me"},
+            {"address": "t3", "agent": "zsh", "state": "live", "where": "home / 1", "cwd": "/Users/me"},
+            {"address": "t4", "agent": "claude-code", "state": "finished", "where": "home / 1"},
+        ]})
     }
 
-    fn chat(pane: &str, project: &str, status: &str, title: Option<&str>) -> Chat {
+    fn chat(terminal: &str, project: &str, status: &str, title: Option<&str>) -> Chat {
         Chat {
-            pane: pane.into(),
+            terminal: terminal.into(),
             project: project.into(),
             status: status.into(),
-            herdr_title: title.map(str::to_string),
+            terminal_title: title.map(str::to_string),
             session: None,
         }
     }
 
     #[test]
-    fn claude_panes_grouped_by_repo_or_workspace_in_workspace_order() {
-        let mut got = chats(&snapshot());
-        for c in &mut got {
-            c.session = None; // no real processes behind the fake panes
-        }
-        assert_eq!(got, [chat("w1:p1", "home", "idle", None), chat("w2:p1", "barkley", "working", Some("Fix tests"))]);
+    fn live_claude_terminals_grouped_by_space_in_app_order() {
+        let get = |t: &str| (t == "t2").then(|| json!({"title": "✳ Fix tests", "foreground": {"pid": 0}}));
+        let got = chats(&ls(), &["home".into(), "barkley".into()], get);
+        assert_eq!(got, [chat("t1", "home", "idle", None), chat("t2", "barkley", "working", Some("Fix tests"))]);
+        // Without the app's order, the order hc lists them in.
+        let got = chats(&ls(), &[], |_| None);
+        assert_eq!(got.iter().map(|c| c.terminal.as_str()).collect::<Vec<_>>(), ["t2", "t1"]);
     }
 
     #[test]
-    fn rows_carry_group_status_and_enter_the_pane() {
+    fn rows_carry_group_status_and_enter_the_terminal() {
         let rows = list(&[chat("w2:p1", "barkley", "blocked", Some("Fix tests"))], "");
         assert_eq!(rows[0].title, "Fix tests");
         assert_eq!(rows[0].group.as_deref(), Some("barkley"));

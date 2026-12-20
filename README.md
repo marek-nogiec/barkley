@@ -57,7 +57,7 @@ Bundled plugins:
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
 | `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them, and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
-| `h`, `h barkley` | Herdr | The Claude chats running in herdr, grouped by project, with their status. Enter opens one as a chat: its transcript above the input, what you type goes to that Claude, and its permission prompts show as rows to answer. See [Herdr](#herdr). |
+| `h`, `h barkley` | Herdr | The Claude Code terminals of the Herdr app, grouped by space, with their status. Enter opens one as a chat: its transcript above the input, what you type goes to that Claude, and its permission prompts show as rows to answer. See [Herdr](#herdr). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 
 ## Config
@@ -120,19 +120,19 @@ BARKLEY_CLAUDE_TOOLS = "WebSearch,WebFetch,Read"  # tools it may use without ask
 
 ### Herdr
 
-`h` lists the Claude panes of your herdr session, grouped by project (the repo, or the workspace
-name) in herdr's order, tagged **Working…**, **Needs you** or **Done**. Typing filters them by
-title, project or last reply. Enter opens one: the conversation shows as a chat, refreshed while
-Claude works, and Enter sends what you type with `herdr agent prompt`. What you send while Claude
-works waits in Barkley and goes when it's free; ↑ in the empty input takes it back to edit. When
-Claude shows a menu (a permission request, "trust this folder?"), the chat shows the question and
-its answers as rows: pick one, or type its number. Barkley moves Claude's cursor there with the
-arrow keys and presses Enter.
+`h` lists the Claude Code terminals of the Herdr app, grouped by space (project) in the app's
+order, tagged **Working…**, **Needs you**, **Done** or **Error**. Typing filters them by title,
+space or last reply. Enter opens one: the conversation shows as a chat, refreshed while Claude
+works, and Enter sends what you type with `hc send`. What you send while Claude works waits in
+Barkley and goes when it's free; ↑ or ⌫ in the empty input takes it back to edit. When Claude
+shows a menu (a permission request, "trust this folder?"), the chat shows the question and its
+answers as rows: pick one, or type its number. Barkley moves Claude's cursor there with
+`hc keys` and presses Enter.
 
-The transcript comes from Claude Code's session file, found through the session herdr reports for
-the pane or Claude's own `~/.claude/sessions/<pid>.json`. Older Claude Code versions write
-neither, so their chat shows the terminal instead. Set `BARKLEY_HERDR_BIN` under
-`[plugin.mini-herdr.env]` if `herdr` isn't on a usual path.
+The transcript comes from Claude Code's session file, found through the terminal's process and
+Claude's own `~/.claude/sessions/<pid>.json`. Older Claude Code versions don't write that, so
+their chat shows the terminal instead. Barkley finds `hc` and `herdr-app` in `~/.local/bin`; set
+`BARKLEY_HERDR_BIN_DIR` under `[plugin.mini-herdr.env]` if they live elsewhere.
 
 ## Plugins
 
