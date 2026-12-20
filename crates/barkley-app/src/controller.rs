@@ -126,6 +126,9 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for Controller {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _n: &NSNotification) {
+            if self.pick_by_number() {
+                return;
+            }
             self.select_block(None);
             self.ui().fit_field(true);
             self.query_changed();
@@ -854,6 +857,22 @@ impl Controller {
         let cur = self.ui().table.selectedRow();
         let next = (cur + delta).rem_euclid(n);
         self.select_row(next as usize);
+    }
+
+    /// In a chat showing choices (rows), a digit typed into the empty input
+    /// picks that row, like clicking it. True: it did.
+    fn pick_by_number(&self) -> bool {
+        if self.ivars().scope.borrow().is_none() {
+            return false;
+        }
+        let text = self.ui().field.stringValue().to_string();
+        let Some(n) = text.parse::<usize>().ok().filter(|n| (1..=9).contains(n)) else { return false };
+        if n > self.ivars().items.borrow().len() {
+            return false;
+        }
+        self.set_field("");
+        self.run_row(n - 1);
+        true
     }
 
     fn run_selected(&self) {

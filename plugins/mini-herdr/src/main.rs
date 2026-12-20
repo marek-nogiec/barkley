@@ -517,7 +517,7 @@ impl Chat {
                 nodes.push(Node::code(&m.prompt).selectable());
             }
             nodes.push(Node::styled(
-                format!("Claude is asking. Pick an answer below, or type its number (1–{}).", m.options.len()),
+                format!("Claude is asking. Pick an answer below, or press its number (1–{}).", m.options.len()),
                 TextStyle::Secondary,
             ));
         } else if self.status == "blocked" {
@@ -546,7 +546,8 @@ impl Chat {
             .recall(!queue.is_empty())
             .refresh_ms(if fast { REFRESH_WORKING_MS } else { REFRESH_IDLE_MS });
         match menu {
-            Some(m) => View { below: View::list(m.rows(&self.terminal)).below, ..view }.placeholder("Answer number…"),
+            Some(m) => View { below: View::list(m.rows(&self.terminal)).below, ..view }
+                .placeholder("Press a number to answer…"),
             None if !queue.is_empty() => view.placeholder("Reply… (↑ edits the queued message)"),
             None => view.placeholder("Reply…"),
         }

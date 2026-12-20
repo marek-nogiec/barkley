@@ -48,6 +48,7 @@ System Settings → General → Login Items.
 | ⌘V in a chat with a copied file or image | attached the same way (copied text still pastes as text) |
 | → at the end of the input, on a row that opens a chat | opens it, like Enter |
 | ⇧⇥ in a Herdr chat | cycles Claude's mode (shown under the input) |
+| 1–9 in a chat showing choices (e.g. Claude's permission menu) | picks that answer at once |
 | Tab or → in a chat's empty input | takes the suggested message (Claude Code's proposed prompt, shown dimmed) |
 | ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
