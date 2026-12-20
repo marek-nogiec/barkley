@@ -33,8 +33,33 @@ pub fn dragged_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String>
         .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
         .filter_map(|url| NSURL::URLWithString(&url))
         .filter_map(|url| url.path())
-        .map(|p| p.to_string())
+        .map(|p| keep(&p.to_string()))
         .collect()
+}
+
+/// `path`, or a copy of it in Barkley's cache when it's a temporary file
+/// that may soon be gone (a screenshot's floating thumbnail, an app's drag
+/// promise), so the chat can still show it later.
+pub fn keep(path: &str) -> String {
+    if !is_temporary(path) || !Path::new(path).is_file() {
+        return path.to_string();
+    }
+    let copy = || -> Option<String> {
+        let name = Path::new(path).file_name()?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+        let dir = Path::new(&std::env::var_os("HOME")?).join(format!("Library/Caches/barkley/dropped/{stamp}"));
+        std::fs::create_dir_all(&dir).ok()?;
+        let to = dir.join(name);
+        std::fs::copy(path, &to).ok()?;
+        Some(to.to_string_lossy().into_owned())
+    };
+    copy().unwrap_or_else(|| path.to_string())
+}
+
+/// Under the system's temporary folders (`/var/folders`, `/tmp`).
+fn is_temporary(path: &str) -> bool {
+    let path = path.strip_prefix("/private").unwrap_or(path);
+    ["/var/folders/", "/tmp/"].iter().any(|t| path.starts_with(t))
 }
 
 /// What ⌘V should attach: copied files, or a copied image (saved as a PNG)
@@ -49,7 +74,7 @@ pub fn pasted_files() -> Vec<String> {
         .filter_map(|url| NSURL::URLWithString(&url))
         .filter(|url| url.isFileURL())
         .filter_map(|url| url.path())
-        .map(|p| p.to_string())
+        .map(|p| keep(&p.to_string()))
         .collect();
     if !files.is_empty() {
         return files;
@@ -218,4 +243,23 @@ pub fn flow(chips: &[Retained<Chip>], width: f64, inset: f64) -> f64 {
         x += w + CHIP_GAP;
     }
     if chips.is_empty() { 0.0 } else { y + CHIP_H + inset }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_files_are_copied_to_the_cache() {
+        assert!(is_temporary("/private/var/folders/_k/x/T/TemporaryItems/shot.png"));
+        assert!(is_temporary("/tmp/a.png"));
+        assert!(!is_temporary("/Users/me/Desktop/shot.png"));
+        let tmp = std::env::temp_dir().join("barkley-keep-test.txt");
+        std::fs::write(&tmp, "hi").unwrap();
+        let kept = keep(&tmp.to_string_lossy());
+        assert!(kept.contains("Library/Caches/barkley/dropped/"), "{kept}");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "hi");
+        std::fs::remove_dir_all(Path::new(&kept).parent().unwrap()).unwrap();
+        assert_eq!(keep("/Users/nobody/missing.png"), "/Users/nobody/missing.png");
+    }
 }
