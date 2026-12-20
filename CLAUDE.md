@@ -63,7 +63,10 @@ folder with the same name wins, and `[plugin.<folder>]` overrides in config.toml
 `barkley_core::plugin::Item`, `convert()` in `script_plugin.rs`, and rendering in `panel.rs`
 (`make_cell`). `verb` and `tag` are examples. **Adding an element** is the same walk for `Node`:
 `barkley_plugin::Node` (+ builder), `barkley_core::plugin::Node`, `convert_node()`, and `build()` in
-`render.rs`. Keep `Node::Unknown` as the serde fallback so old apps survive new plugins.
+`render.rs`. Keep `Node::Unknown` as the serde fallback so old apps survive new plugins. A composite
+element (like `message`, in `barkley_plugin::chat`) instead expands into existing ones inside
+`convert_node()`, so the app needs no change. Item `group` headers are drawn by `make_cell`, and
+`dispatch::rank` keeps a group's rows together.
 
 **App threading:**
 - UI is main-thread only.

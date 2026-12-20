@@ -149,6 +149,11 @@ define_class!(
             self.cell_for_row(table, row as usize)
         }
 
+        #[unsafe(method(tableView:heightOfRow:))]
+        fn height_of_row(&self, _table: &NSTableView, row: NSInteger) -> f64 {
+            panel::row_height(&self.ivars().items.borrow(), row as usize)
+        }
+
         #[unsafe(method_id(tableView:rowViewForRow:))]
         fn row_view(&self, _table: &NSTableView, _row: NSInteger) -> Option<Retained<NSTableRowView>> {
             Some(Retained::into_super(RowView::new(self.mtm())))
@@ -490,7 +495,7 @@ impl Controller {
         } else {
             Accessory::None
         };
-        let cell = panel::make_cell(self.mtm(), items.get(row)?, row, table.bounds().size.width, accessory);
+        let cell = panel::make_cell(self.mtm(), &items, row, table.bounds().size.width, accessory)?;
         Some(Retained::into_super(cell))
     }
 

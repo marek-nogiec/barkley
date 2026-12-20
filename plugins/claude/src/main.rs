@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use barkley_plugin::{Align, Event, Item, Node, TextStyle, View};
+use barkley_plugin::{Event, Item, Node, Speaker, TextStyle, View, chat};
 use claude_codes::io::{ContentBlock, ContentDelta, StreamEvent};
 use claude_codes::{ClaudeInput, ClaudeOutput, SyncClient};
 
@@ -242,8 +242,8 @@ impl Conv {
             .iter()
             .filter(|m| !m.text.is_empty())
             .map(|m| match m.role {
-                Role::User => Node::bubble(question(&m.text), Align::Trailing),
-                Role::Assistant => Node::Column { children: blocks(&m.text), gap: 8 },
+                Role::User => Node::message(Speaker::User, &m.text),
+                Role::Assistant => Node::message(Speaker::Assistant, &m.text),
             })
             .collect();
         let busy = s.pending > 0 && s.error.is_none();
@@ -274,69 +274,13 @@ impl Conv {
         let last_answer = s.messages.iter().rev().find(|m| m.role == Role::Assistant && !m.text.is_empty());
         let subtitle = match (&s.error, last_answer) {
             (Some(e), _) => e.clone(),
-            (None, Some(m)) => {
-                m.text.lines().find(|l| !l.trim().is_empty() && !l.starts_with("```")).unwrap_or("").to_string()
-            }
+            (None, Some(m)) => chat::summary(&m.text),
             (None, None) => String::new(),
         };
         let item = Item::new(one_line(title)).subtitle(one_line(&subtitle)).symbol(ICON).verb("Open");
         let item = if s.pending > 0 { item.tag("Writing…") } else { item };
         item.enter(&self.id)
     }
-}
-
-/// Your message; leading `> ` lines (a reply quoting a block) show as a quote above it.
-fn question(text: &str) -> Node {
-    let quoted: Vec<&str> = text.lines().take_while(|l| l.starts_with('>')).collect();
-    if quoted.is_empty() {
-        return Node::text(text).selectable();
-    }
-    let quote: Vec<&str> = quoted.iter().map(|l| l.strip_prefix("> ").unwrap_or(&l[1..])).collect();
-    let rest: Vec<&str> = text.lines().skip(quoted.len()).collect();
-    Node::Column {
-        children: vec![
-            Node::quote(Node::styled(quote.join("\n"), TextStyle::Secondary)),
-            Node::text(rest.join("\n").trim()).selectable(),
-        ],
-        gap: 6,
-    }
-}
-
-/// An answer as selectable blocks: paragraphs (split on blank lines) and
-/// fenced code. A fence still open (the reply is streaming) shows as code.
-fn blocks(text: &str) -> Vec<Node> {
-    fn flush(para: &mut String, out: &mut Vec<Node>) {
-        if !para.is_empty() {
-            out.push(Node::markdown(std::mem::take(para)).selectable());
-        }
-    }
-    let (mut out, mut para, mut code) = (Vec::new(), String::new(), None::<String>);
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            match code.take() {
-                Some(c) => out.push(Node::code(c.trim_end_matches('\n')).selectable()),
-                None => {
-                    flush(&mut para, &mut out);
-                    code = Some(String::new());
-                }
-            }
-        } else if let Some(c) = code.as_mut() {
-            c.push_str(line);
-            c.push('\n');
-        } else if line.trim().is_empty() {
-            flush(&mut para, &mut out);
-        } else {
-            if !para.is_empty() {
-                para.push('\n');
-            }
-            para.push_str(line);
-        }
-    }
-    if let Some(c) = code.filter(|c| !c.is_empty()) {
-        out.push(Node::code(c.trim_end_matches('\n')).selectable());
-    }
-    flush(&mut para, &mut out);
-    out
 }
 
 /// The spinner label while a tool runs, e.g. "Searching the web: rust 2026".
@@ -490,35 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn answer_splits_into_paragraphs_and_code() {
-        let text = "First **para**\nsame para\n\n```rust\nfn main() {}\n\nlet x = 1;\n```\nAfter.\n\n```sh\nls";
-        assert_eq!(
-            blocks(text),
-            [
-                Node::markdown("First **para**\nsame para").selectable(),
-                Node::code("fn main() {}\n\nlet x = 1;").selectable(),
-                Node::markdown("After.").selectable(),
-                Node::code("ls").selectable(),
-            ]
-        );
-    }
-
-    #[test]
-    fn quoted_reply_shows_the_quote_above_the_text() {
-        assert_eq!(question("plain"), Node::text("plain").selectable());
-        assert_eq!(
-            question("> fn main() {}\n>     x\n\nwhy?"),
-            Node::Column {
-                children: vec![
-                    Node::quote(Node::styled("fn main() {}\n    x", TextStyle::Secondary)),
-                    Node::text("why?").selectable(),
-                ],
-                gap: 6,
-            }
-        );
-    }
-
-    #[test]
     fn no_conversations_shows_a_hint() {
         let items = list(&[], "");
         assert_eq!(items[0].title, "Ask Claude");
@@ -534,10 +449,7 @@ mod tests {
         assert_eq!(v.refresh_ms, Some(REFRESH_MS));
         assert_eq!(
             v.above,
-            Some(Node::column(vec![
-                Node::bubble(Node::text("hi").selectable(), Align::Trailing),
-                Node::spinner(Some("Thinking…"))
-            ]))
+            Some(Node::column(vec![Node::message(Speaker::User, "hi"), Node::spinner(Some("Thinking…"))]))
         );
     }
 
@@ -549,10 +461,7 @@ mod tests {
         assert_eq!(v.refresh_ms, None);
         assert_eq!(
             v.above,
-            Some(Node::column(vec![
-                Node::bubble(Node::text("q").selectable(), Align::Trailing),
-                Node::Column { children: vec![Node::markdown("**a**").selectable()], gap: 8 }
-            ]))
+            Some(Node::column(vec![Node::message(Speaker::User, "q"), Node::message(Speaker::Assistant, "**a**\n")]))
         );
     }
 }

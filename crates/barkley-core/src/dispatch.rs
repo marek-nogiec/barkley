@@ -128,6 +128,21 @@ fn rank(items: &mut Vec<Item>, needle: &str) {
         items.drain(..).map(|it| ((it.score, m.score(needle, &it.title).unwrap_or(0)), it)).collect();
     keyed.sort_by_key(|(k, _)| Reverse(*k));
     items.extend(keyed.into_iter().map(|(_, it)| it));
+    group(items);
+}
+
+/// Pull rows of one group together, groups in the order their best row
+/// ranked. Stable, so rank order holds inside a group.
+fn group(items: &mut [Item]) {
+    let mut order: Vec<Option<String>> = Vec::new();
+    for it in items.iter() {
+        if !order.contains(&it.group) {
+            order.push(it.group.clone());
+        }
+    }
+    if order.len() > 1 {
+        items.sort_by_key(|it| order.iter().position(|g| *g == it.group));
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +195,19 @@ mod tests {
 
     fn titles(view: &View) -> Vec<&str> {
         view.items().iter().map(|i| i.title.as_str()).collect()
+    }
+
+    #[test]
+    fn ranking_keeps_groups_together() {
+        let it = |t: &str, g: &str, score| {
+            let mut i = Item::new(t, "", Action::Nothing).with_score(score);
+            i.group = Some(g.into());
+            i
+        };
+        let mut items = vec![it("a1", "a", 5), it("b1", "b", 9), it("a2", "a", 7), it("b2", "b", 1)];
+        rank(&mut items, "");
+        let got: Vec<_> = items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(got, ["b1", "b2", "a2", "a1"]);
     }
 
     #[test]

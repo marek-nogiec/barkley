@@ -74,6 +74,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "barkley-mini-herdr"
+version = "0.1.0"
+dependencies = [
+ "barkley-plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "barkley-plugin"
 version = "0.1.0"
 dependencies = [

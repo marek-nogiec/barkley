@@ -56,6 +56,7 @@ Bundled plugins:
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
 | `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them, and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
+| `h`, `h barkley` | Herdr | The Claude chats running in herdr, grouped by project, with their status. Enter opens one as a chat: its transcript above the input, and what you type goes to that Claude. See [Herdr](#herdr). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 
 ## Config
@@ -102,7 +103,8 @@ keyword with `[plugin.bookmarks] keyword = "…"`.
 
 `cl <question>` starts a conversation on Sonnet at medium effort through your local Claude Code
 CLI (`claude`), so it uses your own Claude sign-in and needs no API key. Each conversation is one
-`claude` process with no tools and nothing saved to `claude --resume`. They end when Barkley quits.
+`claude` process that can search and read the web (no other tools), with nothing saved to
+`claude --resume`. They end when Barkley quits.
 
 In a conversation, Enter sends, ⌫ on an empty field goes back to the list, Esc hides. Change the
 model or effort in config.toml:
@@ -112,7 +114,21 @@ model or effort in config.toml:
 BARKLEY_CLAUDE_MODEL = "opus"     # default "sonnet"
 BARKLEY_CLAUDE_EFFORT = "low"     # default "medium"
 BARKLEY_CLAUDE_FAST = "1"         # fast mode; only some models (Opus) support it
+BARKLEY_CLAUDE_TOOLS = "WebSearch,WebFetch,Read"  # tools it may use without asking
 ```
+
+### Herdr
+
+`h` lists the Claude panes of your herdr session, grouped by project (the repo, or the workspace
+name) in herdr's order, tagged **Working…**, **Needs you** or **Done**. Typing filters them by
+title, project or last reply. Enter opens one: the conversation shows as a chat, refreshed while
+Claude works, and Enter sends what you type with `herdr agent prompt`. When Claude asks for
+permission, the chat shows its screen; answer it in herdr.
+
+The transcript comes from Claude Code's session file, found through the session herdr reports for
+the pane or Claude's own `~/.claude/sessions/<pid>.json`. Older Claude Code versions write
+neither, so their chat shows the terminal instead. Set `BARKLEY_HERDR_BIN` under
+`[plugin.mini-herdr.env]` if `herdr` isn't on a usual path.
 
 ## Plugins
 
@@ -194,6 +210,7 @@ from inside the plugin folder, and reads JSON from stdout:
 | `score` | Higher ranks first. Without it, rows keep the order you printed them in. |
 | `verb` | Label next to ↩ on the selected row (default: Open / Copy / Run). |
 | `tag` | Short label at the right edge, e.g. "Current". |
+| `group` | Rows with the same group sit together under a header with its name, e.g. a project. Groups keep the order they first appear in. |
 
 A non-zero exit, invalid JSON or a timeout shows a red error row, and the process group gets killed
 at `timeout_ms`.
@@ -289,6 +306,7 @@ A `list` that is the whole `below` region is the selectable result list.
 | `code` | `text` in a monospaced, tinted box (e.g. a snippet). |
 | `bubble` | A tinted rounded box around `child`, at most ¾ wide; `align` as for text. |
 | `quote` | `child` with an accent bar on its left. |
+| `message` | One chat message, drawn the same in every plugin: `from` `user` (a bubble on the right; leading `> ` lines show as a quote) or `assistant` (selectable paragraphs and fenced code blocks); `text`. |
 | `spinner` | Activity indicator with an optional `label`. |
 | `divider` | A hairline. |
 

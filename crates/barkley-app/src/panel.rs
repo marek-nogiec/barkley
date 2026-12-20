@@ -11,7 +11,7 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSBox, NSBoxType,
     NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling,
+    NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling,
     NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreen, NSScrollView, NSTableCellView,
     NSTableColumn, NSTableRowView, NSTableView, NSTableViewStyle, NSTextAlignment, NSTextField, NSView,
     NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -35,6 +35,8 @@ const FIELD_H: f64 = 64.0;
 const CORNER: f64 = FIELD_H / 2.0;
 const LIST_PAD: f64 = 8.0;
 pub const ROW_H: f64 = 56.0;
+/// Room above the first row of a group for its name.
+pub const HEADER_H: f64 = 30.0;
 const MAX_ROWS: usize = barkley_core::dispatch::MAX_RESULTS;
 /// The window spans the screen's full height so the glass can grow down
 /// (results) or up (chat); everything outside the glass is transparent and
@@ -179,10 +181,12 @@ define_class!(
         /// Soft translucent pill instead of the stock accent bar.
         #[unsafe(method(drawSelectionInRect:))]
         fn draw_selection(&self, _dirty: NSRect) {
+            // Only the row itself, not a group header above it.
             let b = self.bounds();
+            let y = if self.isFlipped() { b.origin.y + b.size.height - ROW_H } else { b.origin.y };
             let r = NSRect::new(
-                NSPoint::new(b.origin.x + PILL_INSET, b.origin.y + 2.0),
-                NSSize::new(b.size.width - 2.0 * PILL_INSET, b.size.height - 4.0),
+                NSPoint::new(b.origin.x + PILL_INSET, y + 2.0),
+                NSSize::new(b.size.width - 2.0 * PILL_INSET, ROW_H - 4.0),
             );
             NSColor::labelColor().colorWithAlphaComponent(0.11).setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 16.0, 16.0).fill();
@@ -230,13 +234,13 @@ struct Layout {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Below {
-    /// The selectable result list with this many rows.
-    Rows(usize),
+    /// The selectable result list, this tall (headers included).
+    Rows(f64),
     /// Any other element tree, this tall.
     Height(f64),
 }
 
-const EMPTY: Layout = Layout { above: 0.0, below: Below::Rows(0), bar: FIELD_H, quote: 0.0 };
+const EMPTY: Layout = Layout { above: 0.0, below: Below::Rows(0.0), bar: FIELD_H, quote: 0.0 };
 
 /// Where everything goes for one layout.
 struct Frames {
@@ -458,7 +462,7 @@ impl PanelUi {
         let below = match &view.below {
             None | Some(Node::List(_)) => {
                 self.below.clear();
-                Below::Rows(view.items().len())
+                Below::Rows((0..view.items().len()).map(|i| row_height(view.items(), i)).sum())
             }
             Some(node) => Below::Height(self.below.show(mtm, node).min(max)),
         };
@@ -578,8 +582,8 @@ impl PanelUi {
     fn frames(&self, layout: Layout) -> Frames {
         let above = if layout.above > 0.0 { layout.above + 1.0 } else { 0.0 };
         let below_h = match layout.below {
-            Below::Rows(0) => 0.0,
-            Below::Rows(n) => 2.0 * LIST_PAD + n as f64 * ROW_H,
+            Below::Rows(h) if h <= 0.0 => 0.0,
+            Below::Rows(h) => 2.0 * LIST_PAD + h,
             Below::Height(h) => h,
         };
         let below = if below_h > 0.0 { below_h + 1.0 } else { 0.0 };
@@ -604,8 +608,12 @@ impl PanelUi {
         let quote = NSRect::new(NSPoint::new(0.0, f.bar_y - layout.quote), NSSize::new(WIDTH, layout.quote));
         let sep_below = (line(f.below_y - 1.0), if f.below_h > 0.0 { 1.0 } else { 0.0 });
         let above = NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, layout.above));
-        let rows = matches!(layout.below, Below::Rows(_));
-        let results = NSRect::new(NSPoint::new(0.0, f.below_y + LIST_PAD), NSSize::new(WIDTH, MAX_ROWS as f64 * ROW_H));
+        let (rows, rows_h) = match layout.below {
+            Below::Rows(h) => (true, h),
+            Below::Height(_) => (false, 0.0),
+        };
+        let results_h = (MAX_ROWS as f64 * ROW_H).max(rows_h);
+        let results = NSRect::new(NSPoint::new(0.0, f.below_y + LIST_PAD), NSSize::new(WIDTH, results_h));
         let below = NSRect::new(NSPoint::new(0.0, f.below_y), NSSize::new(WIDTH, if rows { 0.0 } else { f.below_h }));
         self.results.setHidden(!rows);
         self.below.scroll.setHidden(rows);
@@ -762,18 +770,44 @@ pub fn verb(item: &Item) -> Option<&str> {
 }
 
 /// Result row: icon, title over subtitle, and an accessory on the right.
+/// The group name to show above `row`: its group, when the row before has another.
+pub fn row_header(items: &[Item], row: usize) -> Option<&str> {
+    let group = items.get(row)?.group.as_deref()?;
+    let prev = row.checked_sub(1).and_then(|r| items.get(r)).and_then(|it| it.group.as_deref());
+    (prev != Some(group)).then_some(group)
+}
+
+pub fn row_height(items: &[Item], row: usize) -> f64 {
+    if row_header(items, row).is_some() { ROW_H + HEADER_H } else { ROW_H }
+}
+
+/// The cell for `items[row]`, with its group's header above it when it starts one.
 pub fn make_cell(
     mtm: MainThreadMarker,
-    item: &Item,
+    items: &[Item],
     row: usize,
     width: f64,
     accessory: Accessory,
-) -> Retained<NSTableCellView> {
+) -> Option<Retained<NSTableCellView>> {
+    let item = items.get(row)?;
+    let header = row_header(items, row);
     let cell = NSTableCellView::initWithFrame(
         NSTableCellView::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(width, ROW_H)),
+        NSRect::new(NSPoint::ZERO, NSSize::new(width, row_height(items, row))),
     );
     let icon_x = PILL_INSET + 14.0;
+    if let Some(name) = header {
+        // The cell isn't flipped: the row keeps y 0…ROW_H, the header sits on top.
+        let h = label(
+            mtm,
+            name,
+            12.0,
+            NSRect::new(NSPoint::new(icon_x, ROW_H + 4.0), NSSize::new(width - 2.0 * icon_x, 16.0)),
+        );
+        h.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold })));
+        h.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        cell.addSubview(&h);
+    }
     // Icon column is always reserved so titles line up across rows.
     let text_x = icon_x + ICON + 14.0;
     let right = width - PILL_INSET - 14.0;
@@ -830,7 +864,7 @@ pub fn make_cell(
     } else {
         title.setFrameOrigin(NSPoint::new(text_x, (ROW_H - 22.0) / 2.0));
     }
-    cell
+    Some(cell)
 }
 
 /// Small rounded key cap, right-aligned at `right`.

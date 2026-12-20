@@ -1,0 +1,10 @@
+name = "Herdr"
+# `h` lists the Claude chats running in herdr, grouped by project; Enter opens one to chat.
+keyword = "h"
+run = "./barkley-mini-herdr"
+# Remembers what you just sent until the transcript shows it.
+persistent = true
+
+# Talks to the `herdr` CLI. Override in config.toml, e.g.:
+# [plugin.mini-herdr.env]
+# BARKLEY_HERDR_BIN = "/path/to/herdr"

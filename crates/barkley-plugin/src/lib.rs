@@ -33,6 +33,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod chat;
+pub use chat::Speaker;
+
 /// What a plugin prints: `items` (rows under the input) or a whole `view`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
@@ -152,6 +155,8 @@ pub enum Node {
     },
     /// Quoted content: `child` with an accent bar on its left.
     Quote { child: Box<Node> },
+    /// One chat message, drawn the same way in every plugin (see [`chat`]).
+    Message { from: Speaker, text: String },
     /// An activity spinner, with an optional label next to it.
     Spinner {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +285,11 @@ impl Node {
         Node::Quote { child: Box::new(child) }
     }
 
+    /// A chat message: yours as a bubble, replies as paragraphs and code.
+    pub fn message(from: Speaker, text: impl Into<String>) -> Self {
+        Node::Message { from, text: text.into() }
+    }
+
     pub fn spinner(label: Option<&str>) -> Self {
         Node::Spinner { label: label.map(str::to_string) }
     }
@@ -303,6 +313,10 @@ pub struct Item {
     /// Short status shown at the row's right edge, e.g. `"Current"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// Rows with the same group sit together under a header with this name,
+    /// e.g. a project. Groups keep the order they first appear in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +358,12 @@ impl Item {
 
     pub fn tag(mut self, t: impl Into<String>) -> Self {
         self.tag = Some(t.into());
+        self
+    }
+
+    /// Show this row under a header named `g`, with the other rows of that group.
+    pub fn group(mut self, g: impl Into<String>) -> Self {
+        self.group = Some(g.into());
         self
     }
 

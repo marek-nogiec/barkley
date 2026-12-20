@@ -17,7 +17,7 @@ use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
 };
 
-use crate::panel::{self, Accessory, ROW_H, WIDTH};
+use crate::panel::{self, Accessory, WIDTH};
 
 const PAD_X: f64 = 24.0;
 const PAD_Y: f64 = 16.0;
@@ -248,11 +248,15 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64, blocks: &mut Vec<Block>
         }
         // Static rows (the selectable list is the panel's own table).
         Node::List(items) => {
-            let col = Flipped::new(mtm, NSSize::new(width, items.len() as f64 * ROW_H));
-            for (i, item) in items.iter().enumerate() {
-                let cell = panel::make_cell(mtm, item, i, width, Accessory::None);
-                cell.setFrameOrigin(NSPoint::new(0.0, i as f64 * ROW_H));
-                col.addSubview(&cell);
+            let heights: Vec<f64> = (0..items.len()).map(|i| panel::row_height(items, i)).collect();
+            let col = Flipped::new(mtm, NSSize::new(width, heights.iter().sum()));
+            let mut y = 0.0;
+            for (i, h) in heights.iter().enumerate() {
+                if let Some(cell) = panel::make_cell(mtm, items, i, width, Accessory::None) {
+                    cell.setFrameOrigin(NSPoint::new(0.0, y));
+                    col.addSubview(&cell);
+                }
+                y += h;
             }
             let size = col.frame().size;
             Built { view: Retained::into_super(col), size, align: Align::Leading }

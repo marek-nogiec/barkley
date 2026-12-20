@@ -64,6 +64,8 @@ pub struct Item {
     pub verb: Option<String>,
     /// Short status at the row's right edge, e.g. "Current".
     pub tag: Option<String>,
+    /// Rows with the same group sit together under a header with this name.
+    pub group: Option<String>,
     /// Rendered as an error row (e.g. a script plugin failed).
     pub is_error: bool,
 }
@@ -78,6 +80,7 @@ impl Item {
             icon: None,
             verb: None,
             tag: None,
+            group: None,
             is_error: false,
         }
     }

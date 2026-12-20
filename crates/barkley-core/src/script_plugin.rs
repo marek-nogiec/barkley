@@ -257,6 +257,7 @@ fn convert_node(n: proto::Node, dir: &Path, plugin: &str) -> Node {
             Node::Bubble { child: Box::new(convert_node(*child, dir, plugin)), align }
         }
         proto::Node::Quote { child } => Node::Quote { child: Box::new(convert_node(*child, dir, plugin)) },
+        proto::Node::Message { from, text } => convert_node(proto::chat::expand(from, &text), dir, plugin),
         proto::Node::Spinner { label } => Node::Spinner { label },
         proto::Node::Divider => Node::Divider,
         proto::Node::Unknown => Node::Unknown,
@@ -289,6 +290,7 @@ fn convert(items: Vec<proto::Item>, dir: &Path, plugin: &str) -> Vec<Item> {
             }),
             verb: it.verb,
             tag: it.tag,
+            group: it.group,
             is_error: false,
         })
         .collect()
@@ -609,6 +611,14 @@ done
         assert_eq!(names, [("good", "G"), ("shadowed", "User")]);
         assert_eq!(errors.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn message_becomes_plain_elements() {
+        let msg = proto::Node::message(proto::Speaker::User, "hi");
+        let node = convert_node(msg, Path::new("/"), "p");
+        let Node::Bubble { child, align: crate::Align::Trailing } = node else { panic!("{node:?}") };
+        assert!(matches!(*child, Node::Text { selectable: true, .. }));
     }
 
     #[test]
