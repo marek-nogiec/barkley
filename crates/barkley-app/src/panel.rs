@@ -90,7 +90,8 @@ define_class!(
 
         // ⌘1…⌘9 run the matching row. ⌘A selects the query: as a menu-bar app
         // there is no Edit menu to supply it. With a block selected, ⌘C copies
-        // it and ⌘R quotes it in the input.
+        // it and ⌘R quotes it in the input. In a chat, ⌘V with a copied file or
+        // image attaches it.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             if let Some(n) = command_digit(event) {
@@ -102,6 +103,7 @@ define_class!(
             } else if (is_command(event, "c") && controller::copy_block())
                 || (is_command(event, "r") && controller::quote_block())
                 || (is_control(event, "c") && controller::clear_input())
+                || (is_command(event, "v") && controller::paste_files())
             {
                 true
             } else {

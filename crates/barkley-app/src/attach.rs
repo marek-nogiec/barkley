@@ -8,10 +8,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBox, NSBoxType, NSButton, NSColor, NSDraggingInfo, NSEvent, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSPasteboardTypeFileURL, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
+    NSBitmapImageFileType, NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSColor, NSDraggingInfo, NSEvent, NSFont,
+    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 use crate::controller;
 
@@ -33,6 +35,46 @@ pub fn dragged_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String>
         .filter_map(|url| url.path())
         .map(|p| p.to_string())
         .collect()
+}
+
+/// What ⌘V should attach: copied files, or a copied image (saved as a PNG)
+/// when there's no text to paste instead. Empty: paste as usual.
+pub fn pasted_files() -> Vec<String> {
+    let pb = NSPasteboard::generalPasteboard();
+    let files: Vec<String> = pb
+        .pasteboardItems()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
+        .filter_map(|url| NSURL::URLWithString(&url))
+        .filter(|url| url.isFileURL())
+        .filter_map(|url| url.path())
+        .map(|p| p.to_string())
+        .collect();
+    if !files.is_empty() {
+        return files;
+    }
+    // Text that also carries a picture of itself (rich text, web pages) pastes as text.
+    if pb.stringForType(unsafe { NSPasteboardTypeString }).is_some() {
+        return Vec::new();
+    }
+    let png = pb.dataForType(unsafe { NSPasteboardTypePNG }).map(|d| d.to_vec()).or_else(|| {
+        let tiff = pb.dataForType(unsafe { NSPasteboardTypeTIFF })?;
+        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let props = NSDictionary::new();
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }.map(|d| d.to_vec())
+    });
+    png.and_then(|bytes| save_pasted(&bytes)).into_iter().collect()
+}
+
+/// A pasted image as a file the plugin can read: in Barkley's cache folder.
+fn save_pasted(png: &[u8]) -> Option<String> {
+    let dir = Path::new(&std::env::var_os("HOME")?).join("Library/Caches/barkley/pasted");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = dir.join(format!("Pasted image {stamp}.png"));
+    std::fs::write(&path, png).ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 pub struct ChipIvars {

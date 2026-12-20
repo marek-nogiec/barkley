@@ -1127,6 +1127,11 @@ pub fn accepts_files() -> bool {
     CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.ivars().scope.borrow().is_some()))
 }
 
+/// ⌘V in a chat with copied files or an image: attach them. False: paste as usual.
+pub fn paste_files() -> bool {
+    accepts_files() && drop_files(crate::attach::pasted_files())
+}
+
 pub fn drop_files(paths: Vec<String>) -> bool {
     CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.drop_files(paths)))
 }

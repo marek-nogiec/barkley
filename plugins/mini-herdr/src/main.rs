@@ -423,6 +423,8 @@ impl Chat {
     ) -> View {
         let transcript = Transcript::read(self.session.as_ref(), 2 * 1024 * 1024);
         let mut nodes: Vec<Node> = Vec::new();
+        // A running tool call shows its own spinner; then Herdr's step would repeat it.
+        let mut tool_spinner = false;
         if self.session.is_some() {
             // Only the newest unfinished call can still be running.
             let last_open = transcript.entries.iter().rposition(|e| matches!(e, Entry::Tool { result: None, .. }));
@@ -430,6 +432,7 @@ impl Chat {
                 Entry::Said(from, text) => Node::message(*from, text),
                 Entry::Tool { name, input, result, .. } => {
                     let running = result.is_none() && Some(i) == last_open && self.status == "working";
+                    tool_spinner |= running;
                     chat::tool_use(name, input, result.as_ref().map(|(t, e)| (t.as_str(), *e)), running)
                 }
             }));
@@ -472,7 +475,9 @@ impl Chat {
                 nodes.push(Node::code(screen.trim_end()).selectable());
             }
         } else if working {
-            nodes.push(Node::spinner(Some(self.step.as_deref().unwrap_or("Working…"))));
+            if !tool_spinner {
+                nodes.push(Node::spinner(Some(self.step.as_deref().unwrap_or("Working…"))));
+            }
             // Claude's own spinner line: how long, how many tokens.
             if let Some(line) = read_screen(&self.terminal, 0).ok().as_deref().and_then(spinner_line) {
                 nodes.push(Node::styled(line, TextStyle::Secondary));

@@ -45,6 +45,7 @@ System Settings → General → Login Items.
 | ← on an empty input in a chat | back to the plugin's list |
 | ← on an empty input in a plugin's list | out to plain search |
 | Drop files on the panel in a chat | attached to your next message, shown as chips under the text (✕ on hover removes one) |
+| ⌘V in a chat with a copied file or image | attached the same way (copied text still pastes as text) |
 | ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
