@@ -62,6 +62,11 @@ const PILL_PAD: f64 = 12.0;
 const SEARCH_FONT: f64 = 26.0;
 const CHAT_FONT: f64 = 18.0;
 const CHAT_LINE_HEIGHT: f64 = 1.3;
+/// How much of the window background tints the glass: search, and chats.
+const GLASS_TINT: f64 = 0.55;
+const GLASS_TINT_CHAT: f64 = 0.78;
+/// Room under an expanded input's text (or its files), like the top of the panel's content.
+const INPUT_BOTTOM: f64 = 16.0;
 /// The expanded input's header strip, and the icon and pill in it.
 const STRIP_H: f64 = 32.0;
 const ICON_SMALL: f64 = 15.0;
@@ -388,7 +393,7 @@ impl PanelUi {
         glass.setStyle(NSGlassEffectViewStyle::Regular);
         glass.setCornerRadius(CORNER);
         // Frost it more than the default so text behind doesn't compete with results.
-        glass.setTintColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(0.55)));
+        glass.setTintColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(GLASS_TINT)));
         root.addSubview(&glass);
 
         let content = FlippedView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(WIDTH, FIELD_H)));
@@ -646,6 +651,9 @@ impl PanelUi {
         }
         let size = if on { CHAT_FONT } else { SEARCH_FONT };
         self.field.setFont(Some(&NSFont::systemFontOfSize(size)));
+        // Chats are for reading: less of what's behind shows through.
+        let tint = if on { GLASS_TINT_CHAT } else { GLASS_TINT };
+        self.glass.setTintColor(Some(&NSColor::windowBackgroundColor().colorWithAlphaComponent(tint)));
         self.fit_field(false);
     }
 
@@ -755,18 +763,18 @@ impl PanelUi {
             let text_w = WIDTH - 48.0;
             let text_h = self.text_height(text_w);
             let field = NSRect::new(NSPoint::new(24.0, STRIP_H + 10.0), NSSize::new(text_w, text_h));
-            let mut bottom = STRIP_H + 10.0 + text_h + 10.0;
+            let mut bottom = STRIP_H + 10.0 + text_h + INPUT_BOTTOM;
             let chips = self.chips.borrow();
             if chips.is_empty() {
                 self.tray.setHidden(true);
             } else {
                 let tray_w = WIDTH - 32.0;
                 let tray_h = attach::flow(&chips, tray_w, 8.0);
-                let frame = NSRect::new(NSPoint::new(16.0, bottom + 4.0), NSSize::new(tray_w, tray_h));
+                let frame = NSRect::new(NSPoint::new(16.0, bottom - INPUT_BOTTOM + 14.0), NSSize::new(tray_w, tray_h));
                 self.tray.setFrame(frame);
                 self.tray_bg.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
                 self.tray.setHidden(false);
-                bottom += 4.0 + tray_h + 12.0;
+                bottom += 14.0 - INPUT_BOTTOM + tray_h + INPUT_BOTTOM;
             }
             (bottom, field)
         } else {
