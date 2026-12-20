@@ -38,6 +38,9 @@ pub struct Ivars {
     items: RefCell<Vec<Item>>,
     /// What's on screen.
     view: RefCell<View>,
+    /// When you picked an answer in a chat: the input stays locked and the
+    /// pick marked until its reply arrives, and at least `CHOSEN_MIN`.
+    answering: Cell<Option<Instant>>,
     /// Logical visibility; the window stays on screen while it fades out.
     shown: Cell<bool>,
     /// Bumped on every show/hide so a stale fade-out can't close a reopened panel.
@@ -248,6 +251,7 @@ impl Controller {
             scope: RefCell::new(None),
             pin: RefCell::new(None),
             files: RefCell::new(Vec::new()),
+            answering: Cell::new(None),
             quote: RefCell::new(None),
             token: Arc::new(AtomicU64::new(0)),
         });
@@ -546,10 +550,46 @@ impl Controller {
         self.ivars().scope.borrow().as_ref().map(|s| (s.plugin.clone(), s.id.clone()))
     }
 
+    /// An answer row in a chat: checkmark it, lock the input until the reply.
+    fn mark_chosen(&self, row: usize) {
+        if let Some(item) = self.ivars().items.borrow_mut().get_mut(row) {
+            item.icon = Some(barkley_core::Icon::Symbol("checkmark.circle.fill".into()));
+            item.tag = Some("Chosen".into());
+        }
+        self.ivars().answering.set(Some(Instant::now()));
+        let ui = self.ui();
+        ui.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row), false);
+        self.refresh_rows(&[row]);
+        ui.field.setEditable(false);
+    }
+
     /// A view for request `token` arrived.
     pub fn view_ready(&self, token: u64, source: Source, view: View) {
         if self.ivars().token.load(Ordering::SeqCst) != token {
             return;
+        }
+        if let Some(at) = self.ivars().answering.get() {
+            let left = CHOSEN_MIN.saturating_sub(at.elapsed());
+            if !left.is_zero() {
+                // Keep the pick marked a moment, so you see what was sent.
+                let held = RefCell::new(Some((source, view)));
+                let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                    if let Some((source, view)) = held.borrow_mut().take() {
+                        with(|c| c.view_ready(token, source, view));
+                    }
+                });
+                unsafe {
+                    objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                        left.as_secs_f64(),
+                        false,
+                        &block,
+                    )
+                };
+                return;
+            }
+            self.ivars().answering.set(None);
+            self.ui().field.setEditable(true);
+            self.focus_field_at_end();
         }
         if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scope.borrow_mut().as_mut()) {
             scope.id = new.clone();
@@ -767,6 +807,9 @@ impl Controller {
         if !self.ivars().shown.replace(false) {
             return;
         }
+        if self.ivars().answering.take().is_some() {
+            ui.field.setEditable(true); // its reply may never come back here
+        }
         self.ivars().command_held.set(false);
         self.ivars().token.fetch_add(1, Ordering::SeqCst); // stop refreshing
         let token = self.ivars().visibility.get() + 1;
@@ -884,6 +927,12 @@ impl Controller {
 
     pub fn run_row(&self, row: usize) {
         let Some(item) = self.ivars().items.borrow().get(row).cloned() else { return };
+        if self.ivars().answering.get().is_some() {
+            return; // one answer at a time
+        }
+        if self.ivars().scope.borrow().is_some() && matches!(item.action, Action::Enter { submit: Some(_), .. }) {
+            self.mark_chosen(row);
+        }
         if let Action::Enter { plugin, scope, submit } = item.action {
             self.enter(plugin, scope, submit);
         } else if item.action != Action::Nothing {
@@ -1260,6 +1309,9 @@ pub fn drop_files(paths: Vec<String>) -> bool {
 pub fn remove_file(index: usize) {
     with(|c| c.remove_file(index));
 }
+
+/// How long a picked answer stays marked, at least.
+const CHOSEN_MIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The name a view's `keys` use for an editing command, e.g. ⇧⇥ → "shift+tab".
 fn key_name(cmd: Sel) -> Option<&'static str> {
