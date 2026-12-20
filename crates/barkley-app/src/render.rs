@@ -27,9 +27,9 @@ const PAD_Y: f64 = 16.0;
 const BODY: f64 = 15.0;
 const SECONDARY: f64 = 13.0;
 /// The reading style (chat messages): New York, a size up, roomy lines.
-/// Chat replies' opacity, for 80% of body text's brightness. The glass's
-/// vibrancy lifts text, so this sits well under 0.8 × body's 0.85.
-const READING_ALPHA: f64 = 0.48;
+/// Chat replies' opacity, for 90% of body text's brightness. The glass's
+/// vibrancy lifts text, so this sits well under 0.9 × body's 0.85.
+const READING_ALPHA: f64 = 0.62;
 const READING: f64 = 16.0;
 const READING_LINE_HEIGHT: f64 = 1.3;
 /// Insets inside a bubble.
