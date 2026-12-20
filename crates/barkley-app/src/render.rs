@@ -4,16 +4,17 @@
 
 use std::cell::{Cell, RefCell};
 
+use barkley_core::settings::ChatSettings;
 use barkley_core::{Align, Node, TextStyle};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBezierPath, NSBox, NSBoxType, NSColor, NSControlSize, NSFont, NSFontAttributeName,
-    NSFontDescriptorSymbolicTraits, NSFontDescriptorSystemDesignSerif, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSLinkAttributeName, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTextField,
-    NSUnderlineStyleAttributeName, NSView,
+    NSBezierPath, NSBox, NSBoxType, NSColor, NSControlSize, NSFont, NSFontAttributeName, NSFontDescriptor,
+    NSFontDescriptorSymbolicTraits, NSFontDescriptorSystemDesignSerif, NSFontFamilyAttribute, NSFontSymbolicTrait,
+    NSFontTraitsAttribute, NSFontWeightRegular, NSFontWeightTrait, NSForegroundColorAttributeName, NSImage,
+    NSImageScaling, NSImageView, NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTextField, NSUnderlineStyleAttributeName, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect, NSSize,
@@ -26,10 +27,24 @@ const PAD_X: f64 = 24.0;
 const PAD_Y: f64 = 16.0;
 const BODY: f64 = 15.0;
 const SECONDARY: f64 = 13.0;
+thread_local! {
+    /// `[chat]` from config.toml: reply font, weights, opacities.
+    static CHAT: RefCell<ChatSettings> = RefCell::new(ChatSettings::default());
+}
+
+/// Use `chat` for chats from now on (values clamped to what makes sense).
+pub fn set_chat_style(mut chat: ChatSettings) {
+    chat.weight = chat.weight.clamp(100, 900);
+    chat.bold_weight = chat.bold_weight.clamp(100, 900);
+    chat.text_opacity = chat.text_opacity.clamp(0.0, 1.0);
+    chat.glass_opacity = chat.glass_opacity.clamp(0.0, 1.0);
+    CHAT.with(|c| *c.borrow_mut() = chat);
+}
+
+pub fn chat_style() -> ChatSettings {
+    CHAT.with(|c| c.borrow().clone())
+}
 /// The reading style (chat messages): New York, a size up, roomy lines.
-/// Chat replies' opacity, for 85% of body text's brightness. The glass's
-/// vibrancy lifts text, so this sits well under 0.85 × body's 0.85.
-const READING_ALPHA: f64 = 0.54;
 const READING: f64 = 16.0;
 const READING_LINE_HEIGHT: f64 = 1.3;
 /// Insets inside a bubble.
@@ -363,11 +378,11 @@ fn text_view(mtm: MainThreadMarker, text: &str, style: TextStyle, align: Align, 
     let color = match style {
         TextStyle::Body => NSColor::labelColor(),
         // Softer than body text, for long reads.
-        TextStyle::Reading => NSColor::labelColor().colorWithAlphaComponent(READING_ALPHA),
+        TextStyle::Reading => NSColor::labelColor().colorWithAlphaComponent(chat_style().text_opacity),
         TextStyle::Secondary => NSColor::secondaryLabelColor(),
         TextStyle::Error => NSColor::systemRedColor(),
     };
-    let font = if reading { serif(size) } else { NSFont::systemFontOfSize(size) };
+    let font = if reading { reading_font(size, chat_style().weight, false) } else { NSFont::systemFontOfSize(size) };
     let l = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
     l.setFont(Some(&font));
     l.setTextColor(Some(&color));
@@ -377,7 +392,7 @@ fn text_view(mtm: MainThreadMarker, text: &str, style: TextStyle, align: Align, 
         l.setAllowsEditingTextAttributes(true);
         let line_height = if reading { READING_LINE_HEIGHT } else { 1.0 };
         let plain = if markdown { None } else { Some(text) };
-        l.setAttributedStringValue(&styled(text, &font, &color, line_height, plain));
+        l.setAttributedStringValue(&styled(text, &font, &color, line_height, plain, reading));
     }
     let fit = l.cell().map_or(NSSize::new(width, size * 1.4), |c| {
         c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(width, 1.0e6)))
@@ -401,10 +416,57 @@ pub fn spinner(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSProgressIndic
 }
 
 /// The system serif (New York) at `size`; SF if it's missing.
-fn serif(size: f64) -> Retained<NSFont> {
+/// The chat reply font (`[chat] font`, New York by default) at a CSS-style
+/// `weight` (100–900); fonts without that weight use their closest.
+fn reading_font(size: f64, weight: u16, italic: bool) -> Retained<NSFont> {
+    let chat = chat_style();
+    let family = chat.font.trim();
     let sf = NSFont::systemFontOfSize(size);
-    let desc = sf.fontDescriptor().fontDescriptorWithDesign(unsafe { NSFontDescriptorSystemDesignSerif });
-    desc.and_then(|d| NSFont::fontWithDescriptor_size(&d, size)).unwrap_or(sf)
+    let base = if family.is_empty() || family.eq_ignore_ascii_case("New York") {
+        sf.fontDescriptor().fontDescriptorWithDesign(unsafe { NSFontDescriptorSystemDesignSerif })
+    } else {
+        let keys = unsafe { [NSFontFamilyAttribute] };
+        let name = NSString::from_str(family);
+        let values: [&AnyObject; 1] = [&name];
+        let attrs = NSDictionary::from_slices(&keys, &values);
+        // SAFETY: the dictionary holds a valid font attribute (family: a string).
+        Some(unsafe { NSFontDescriptor::fontDescriptorWithFontAttributes(Some(&attrs)) })
+    };
+    let Some(base) = base else { return sf };
+    let mut symbolic = base.symbolicTraits();
+    if italic {
+        symbolic |= NSFontDescriptorSymbolicTraits::TraitItalic;
+    }
+    let symbolic = NSNumber::new_u32(symbolic.0);
+    let weight = NSNumber::new_f64(ns_weight(weight));
+    let trait_keys = unsafe { [NSFontSymbolicTrait, NSFontWeightTrait] };
+    let trait_values: [&AnyObject; 2] = [&symbolic, &weight];
+    let traits = NSDictionary::from_slices(&trait_keys, &trait_values);
+    let keys = unsafe { [NSFontTraitsAttribute] };
+    let values: [&AnyObject; 1] = [&traits];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    // SAFETY: traits is a dictionary of number-valued font traits, as AppKit expects.
+    let desc = unsafe { base.fontDescriptorByAddingAttributes(&attrs) };
+    NSFont::fontWithDescriptor_size(&desc, size).unwrap_or(sf)
+}
+
+/// CSS weight (100–900) → AppKit's weight trait (−1…1), between its named weights.
+fn ns_weight(css: u16) -> f64 {
+    const STOPS: [(f64, f64); 9] = [
+        (100.0, -0.8),
+        (200.0, -0.6),
+        (300.0, -0.4),
+        (400.0, 0.0),
+        (500.0, 0.23),
+        (600.0, 0.3),
+        (700.0, 0.4),
+        (800.0, 0.56),
+        (900.0, 0.62),
+    ];
+    let css = f64::from(css).clamp(100.0, 900.0);
+    let i = STOPS.iter().rposition(|(w, _)| *w <= css).unwrap_or(0).min(STOPS.len() - 2);
+    let ((w0, t0), (w1, t1)) = (STOPS[i], STOPS[i + 1]);
+    t0 + (t1 - t0) * (css - w0) / (w1 - w0)
 }
 
 /// Markdown → attributed string in `body`'s family and size, `color`, lines
@@ -417,6 +479,7 @@ fn styled(
     color: &NSColor,
     line_height: f64,
     plain: Option<&str>,
+    reading: bool,
 ) -> Retained<NSMutableAttributedString> {
     let out = NSMutableAttributedString::new();
     let size = body.pointSize();
@@ -464,6 +527,10 @@ fn styled(
         for span in pieces.into_iter().filter(|s| !s.text.is_empty()) {
             let font = if span.code {
                 NSFont::monospacedSystemFontOfSize_weight(line_size - 1.0, unsafe { NSFontWeightRegular })
+            } else if reading {
+                let chat = chat_style();
+                let weight = if span.bold || heading > 0 { chat.bold_weight } else { chat.weight };
+                reading_font(line_size, weight, span.italic || line.kind == LineKind::Quote)
             } else {
                 let mut traits = NSFontDescriptorSymbolicTraits::empty();
                 if span.bold || heading > 0 {
@@ -705,6 +772,15 @@ mod tests {
                 s("d*e", false, false, true),
             ]
         );
+    }
+
+    #[test]
+    fn css_weights_map_to_appkit_weights() {
+        assert_eq!(ns_weight(400), 0.0);
+        assert_eq!(ns_weight(700), 0.4);
+        assert_eq!(ns_weight(50), -0.8);
+        assert!((ns_weight(350) - -0.2).abs() < 1e-9);
+        assert_eq!(ns_weight(950), 0.62);
     }
 
     #[test]

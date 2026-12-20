@@ -278,6 +278,7 @@ impl Controller {
             .map(|e| Item::error("Config error (using defaults)", e))
             .chain(plugin_errs.into_iter().map(|e| Item::error("Plugin failed to load", e)))
             .collect();
+        crate::render::set_chat_style(settings.chat.clone());
         *self.ivars().settings.borrow_mut() = settings;
         *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
         *self.ivars().problems.borrow_mut() = problems;

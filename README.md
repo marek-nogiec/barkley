@@ -72,8 +72,8 @@ Bundled plugins:
 ## Config
 
 `~/Library/Application Support/Barkley/config.toml` is created on first run. Open it from the
-menu-bar icon → **Open Config File**. **Reload Config & Plugins** applies plugin changes. Hotkey
-changes need a restart.
+menu-bar icon → **Open Config File**. **Reload Config & Plugins** applies plugin and chat changes.
+Hotkey changes need a restart.
 
 ```toml
 default_plugin = ""        # keyword the panel opens in, e.g. "h"; ⌫ or ← on an empty input leaves it
@@ -81,6 +81,14 @@ default_plugin = ""        # keyword the panel opens in, e.g. "h"; ⌫ or ← on
 [hotkey]
 double_cmd = true          # needs Accessibility
 chord = "alt+space"        # "" disables; e.g. "cmd+shift+space"
+
+[chat]                     # how chats look; every line is optional, these are the defaults
+font = "New York"          # reply font family, e.g. "Charter", "Avenir Next"
+weight = 400               # 100 (thin) to 900 (black); fonts without it use the closest
+bold_weight = 700          # **bold** text
+text_opacity = 0.54        # 0–1; the glass brightens text, so 0.54 reads as 85% of full
+glass_opacity = 0.9        # 0 (clear) to 1 (solid)
+glass_color = ""           # "#rrggbb" tint; "" = charcoal in dark mode, light in light mode
 
 [plugins]
 dir = "~/Library/Application Support/Barkley/plugins"

@@ -64,7 +64,6 @@ const CHAT_FONT: f64 = 18.0;
 const CHAT_LINE_HEIGHT: f64 = 1.3;
 /// How much of the window background tints the glass: search, and chats.
 const GLASS_TINT: f64 = 0.55;
-const GLASS_TINT_CHAT: f64 = 0.9;
 /// The glass tint's gray in dark mode (0 black, 1 white): charcoal, between
 /// the window background (0.09) and a soft gray (0.28), so the panel reads
 /// gray rather than black.
@@ -705,8 +704,13 @@ impl PanelUi {
         let size = if on { CHAT_FONT } else { SEARCH_FONT };
         self.field.setFont(Some(&NSFont::systemFontOfSize(size)));
         // Chats are for reading: less of what's behind shows through.
-        let tint = if on { GLASS_TINT_CHAT } else { GLASS_TINT };
-        self.glass.setTintColor(Some(&glass_tint(tint)));
+        // `[chat] glass_opacity` and `glass_color` in config.toml.
+        let chat = crate::render::chat_style();
+        let tint = match chat.glass_rgb().filter(|_| on) {
+            Some((r, g, b)) => NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, chat.glass_opacity),
+            None => glass_tint(if on { chat.glass_opacity } else { GLASS_TINT }),
+        };
+        self.glass.setTintColor(Some(&tint));
         self.fit_field(false);
     }
 
