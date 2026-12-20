@@ -633,6 +633,17 @@ impl Chat {
                 nodes.push(Node::styled(line, TextStyle::Secondary));
             }
         }
+        // Claude Code can take a queued message mid-turn: once the transcript
+        // has it (among your latest messages), it's no longer queued.
+        let recent: Vec<&str> = transcript
+            .messages
+            .iter()
+            .rev()
+            .filter(|(f, _)| *f == Speaker::User)
+            .take(5)
+            .map(|(_, t)| t.trim())
+            .collect();
+        let queue: Vec<&String> = queue.iter().filter(|t| !recent.contains(&t.trim())).collect();
         nodes.extend(queue.iter().map(|t| chat::queued(t)));
         if let Some(e) = error {
             nodes.push(Node::styled(e, TextStyle::Error));
