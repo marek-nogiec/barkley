@@ -652,13 +652,21 @@ impl Controller {
         let items = view.items().to_vec();
         let n = items.len();
         let was_empty = self.ivars().items.borrow().is_empty();
+        // A refresh with the same rows keeps the one you moved to.
+        let same_rows = {
+            let old = self.ivars().items.borrow();
+            old.len() == n && old.iter().zip(&items).all(|(a, b)| a.title == b.title)
+        };
+        let keep = self.ivars().selected.get().filter(|_| same_rows);
         *self.ivars().items.borrow_mut() = items;
         self.ivars().selected.set(None);
         ui.table.reloadData();
         ui.set_placeholder(view.placeholder.as_deref().unwrap_or(PLACEHOLDER));
         ui.show_view(self.mtm(), &view, self.ivars().shown.get());
         // In a scope, rows wait for the arrows, so Enter still submits.
-        if n > 0 && self.ivars().scope.borrow().is_none() {
+        if let Some(row) = keep {
+            self.select_row(row);
+        } else if n > 0 && self.ivars().scope.borrow().is_none() {
             self.select_row(0);
         }
         if n > 0 && was_empty && self.ivars().shown.get() {
