@@ -178,6 +178,7 @@ pub enum Node {
     Code { text: String, selectable: bool },
     Bubble { child: Box<Node>, align: Align },
     Quote { child: Box<Node> },
+    Image { path: String, align: Align },
     Spinner { label: Option<String> },
     Divider,
     Unknown,

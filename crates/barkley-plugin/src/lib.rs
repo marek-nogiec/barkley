@@ -180,6 +180,12 @@ pub enum Node {
     },
     /// Quoted content: `child` with an accent bar on its left.
     Quote { child: Box<Node> },
+    /// A picture from a file (absolute path), scaled down to fit, rounded.
+    Image {
+        path: String,
+        #[serde(default, skip_serializing_if = "Align::is_leading")]
+        align: Align,
+    },
     /// One chat message, drawn the same way in every plugin (see [`chat`]).
     Message { from: Speaker, text: String },
     /// One tool call in a chat, drawn the same in every plugin (see [`chat`]):
@@ -353,6 +359,10 @@ impl Node {
     /// A chat message: yours as a bubble, replies as paragraphs and code.
     pub fn message(from: Speaker, text: impl Into<String>) -> Self {
         Node::Message { from, text: text.into() }
+    }
+
+    pub fn image(path: impl Into<String>, align: Align) -> Self {
+        Node::Image { path: path.into(), align }
     }
 
     pub fn spinner(label: Option<&str>) -> Self {

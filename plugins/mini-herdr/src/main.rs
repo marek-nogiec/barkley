@@ -323,14 +323,11 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
     if chats.is_empty() {
         return vec![Item::new("No Claude chats in Herdr").subtitle("Start Claude in a Herdr terminal").symbol(ICON)];
     }
-    let needle = query.trim().to_lowercase();
+    let needle = query.to_lowercase();
     chats
         .iter()
         .map(|c| (c, Transcript::read(c.session.as_ref(), 256 * 1024)))
-        .filter(|(c, t)| {
-            needle.is_empty()
-                || [c.title(t), c.project.clone(), t.last_reply()].iter().any(|s| s.to_lowercase().contains(&needle))
-        })
+        .filter(|(c, t)| matches_words(&needle, &format!("{} {}", c.title(t), c.project).to_lowercase()))
         .map(|(c, t)| {
             // Without a reply yet, the terminal tells same-titled chats apart.
             let reply = t.last_reply();
@@ -701,6 +698,12 @@ fn is_hint(line: &str) -> bool {
     l.contains("esc to") || l.contains("enter to")
 }
 
+/// Every word of `needle` (lowercase) is in `haystack` (lowercase). Replies
+/// aren't searched: a long one contains almost any short word.
+fn matches_words(needle: &str, haystack: &str) -> bool {
+    needle.split_whitespace().all(|w| haystack.contains(w))
+}
+
 /// A horizontal rule Claude draws above a dialog.
 fn is_rule(line: &str) -> bool {
     line.chars().count() > 3 && line.chars().all(|c| matches!(c, '─' | '╌' | '━' | '-' | '…'))
@@ -1026,6 +1029,13 @@ mod tests {
         let screen = "⏺ Done.\n\n· Channeling… (11s · ↓ 925 tokens)      │\n  ⎿ Tip: use /plan\n────\n❯ \n";
         assert_eq!(spinner_line(screen).as_deref(), Some("Channeling… (11s · ↓ 925 tokens)"));
         assert_eq!(spinner_line("❯ hello…\n• a list item"), None);
+    }
+
+    #[test]
+    fn filter_needs_every_word() {
+        assert!(matches_words("", "anything"));
+        assert!(matches_words("jelly lan", "dockerized lan-only jellyfin configs"));
+        assert!(!matches_words("jelly barkley", "dockerized lan-only jellyfin configs"));
     }
 
     #[test]

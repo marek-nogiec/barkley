@@ -40,7 +40,7 @@ System Settings → General → Login Items.
 | Enter / click | run the selected row |
 | ⌘1 … ⌘9 | run that row (hold ⌘ to see the numbers) |
 | Esc / click outside | hide |
-| keyword + Space or Tab (`cl `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
+| keyword + Space or Tab (`c `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
 | ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
 | ← on an empty input in a chat | back to the plugin's list |
 | ← on an empty input in a plugin's list | out to plain search |
@@ -63,7 +63,7 @@ Bundled plugins:
 | `10 km to mi`, `100 f in c`, `2 gb to mb` | Units | Converts length, mass, volume, temperature and data. Enter copies the number. |
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
-| `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them, and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
+| `c why is the sky blue`, `c` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `c` alone lists them with a status dot (writing, failed, unread reply), and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
 | `h`, `h barkley` | Herdr | The Claude Code terminals of the Herdr app, grouped by space, with their status. Enter opens one as a chat: its transcript above the input, what you type goes to that Claude, and its permission prompts show as rows to answer. See [Herdr](#herdr). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 
@@ -111,7 +111,7 @@ keyword with `[plugin.bookmarks] keyword = "…"`.
 
 ### Claude
 
-`cl <question>` starts a conversation on Sonnet at medium effort through your local Claude Code
+`c <question>` starts a conversation on Sonnet at medium effort through your local Claude Code
 CLI (`claude`), so it uses your own Claude sign-in and needs no API key. Each conversation is one
 `claude` process that can search and read the web (no other tools), with nothing saved to
 `claude --resume`. They end when Barkley quits.
@@ -322,6 +322,7 @@ A `list` that is the whole `below` region is the selectable result list.
 | `quote` | `child` with an accent bar on its left. |
 | `message` | One chat message, drawn the same in every plugin: `from` `user` (a bubble on the right; leading `> ` lines show as a quote) or `assistant` (selectable paragraphs and fenced code blocks); `text`. |
 | `tool` | One tool call in a chat, drawn the same in every plugin: `name`, `detail` (e.g. the command or query), `result` (its first line shows under it), `error`, `running` (a spinner instead). |
+| `image` | A picture from a file: `path` (absolute), `align`. Scaled down to fit, with rounded corners. In a chat, your messages show attached images this way. |
 | `spinner` | Activity indicator with an optional `label`. |
 | `divider` | A hairline. |
 

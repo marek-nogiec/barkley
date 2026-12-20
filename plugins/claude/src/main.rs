@@ -2,7 +2,7 @@
 //!
 //! Each conversation is one long-running `claude -p` process (Claude Code CLI,
 //! stream-json in and out, driven through the `claude-codes` crate), so it
-//! keeps going while the panel is hidden. `cl` alone lists the conversations.
+//! keeps going while the panel is hidden. `c` alone lists the conversations.
 //! Everything lives in this persistent plugin process; quitting Barkley ends them.
 
 use std::collections::VecDeque;
@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use barkley_plugin::{Event, Item, Node, Speaker, TextStyle, View, chat};
+use barkley_plugin::{Event, Item, Node, Speaker, Status, TextStyle, View, chat};
 use claude_codes::io::{
     ContentBlock, ContentDelta, ImageBlock, ImageSource, ImageSourceType, MediaType, StreamEvent, TextBlock,
 };
@@ -113,7 +113,7 @@ fn attachment(path: &str) -> Result<ContentBlock, String> {
     })
 }
 
-/// `cl` alone: the conversations, newest first. `cl <text>`: a row that asks
+/// `c` alone: the conversations, newest first. `c <text>`: a row that asks
 /// it, then the conversations containing it (case-insensitive).
 fn list(convs: &[Arc<Conv>], query: &str) -> Vec<Item> {
     let query = query.trim();
@@ -179,6 +179,8 @@ struct Transcript {
     /// and ↑ takes the newest back to edit.
     queued: VecDeque<String>,
     error: Option<String>,
+    /// A reply finished that you haven't seen yet (the chat wasn't open).
+    unread: bool,
 }
 
 impl Conv {
@@ -299,7 +301,11 @@ impl Conv {
                 _ => {}
             }
         }
-        lock(&self.state).running = false;
+        {
+            let mut s = lock(&self.state);
+            s.running = false;
+            s.unread = true;
+        }
         if done { Ok(()) } else { Err("claude exited".into()) }
     }
 
@@ -351,7 +357,8 @@ impl Conv {
 
     /// The conversation above the input: your messages as bubbles, replies as text.
     fn view(&self) -> View {
-        let s = lock(&self.state);
+        let mut s = lock(&self.state);
+        s.unread = false; // you're looking at it
         let mut nodes: Vec<Node> = s
             .messages
             .iter()
@@ -407,9 +414,22 @@ impl Conv {
             (None, Some(m)) => chat::summary(&m.text),
             (None, None) => String::new(),
         };
-        let item = Item::new(one_line(title)).subtitle(one_line(&subtitle)).symbol(ICON).verb("Open");
-        let item = if s.running { item.tag("Writing…") } else { item };
-        item.enter(&self.id)
+        Item::new(one_line(title))
+            .subtitle(one_line(&subtitle))
+            .symbol(ICON)
+            .verb("Open")
+            .status(status(&s))
+            .enter(&self.id)
+    }
+}
+
+/// The row's dot: writing, failed, a reply you haven't read, or idle.
+fn status(s: &Transcript) -> Status {
+    match () {
+        _ if s.running || !s.queued.is_empty() => Status::Running,
+        _ if s.error.is_some() => Status::Error,
+        _ if s.unread => Status::Done,
+        _ => Status::Idle,
     }
 }
 
@@ -497,6 +517,7 @@ mod tests {
             running: pending > 0,
             queued: VecDeque::new(),
             error: None,
+            unread: false,
         };
         Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), wake })
     }
@@ -548,8 +569,8 @@ mod tests {
         let a = conv("a", &[(Role::User, "first q"), (Role::Assistant, "\n**answer** `one`\nmore")], 0);
         let b = conv("b", &[(Role::User, "second\nq")], 1);
         let items = list(&[a, b], "");
-        let rows: Vec<_> = items.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.tag.as_deref())).collect();
-        assert_eq!(rows, [("second q", "", Some("Writing…")), ("first q", "answer one", None)]);
+        let rows: Vec<_> = items.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.status)).collect();
+        assert_eq!(rows, [("second q", "", Some(Status::Running)), ("first q", "answer one", Some(Status::Idle))]);
         assert_eq!(items[1].action, Some(barkley_plugin::Action::Enter { scope: "a".into(), submit: None }));
     }
 

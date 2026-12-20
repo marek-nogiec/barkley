@@ -321,7 +321,7 @@ impl Controller {
         } else if cmd == sel!(cancelOperation:) {
             self.hide();
         } else if cmd == sel!(insertTab:) {
-            // `cl` + Tab pins like `cl ` does.
+            // `c` + Tab pins like `c ` does.
             let text = self.ui().field.stringValue().to_string();
             if self.ivars().pin.borrow().is_some() || !self.try_pin(&format!("{} ", text.trim())) {
                 return false;
@@ -593,7 +593,7 @@ impl Controller {
                 if ui.contains_screen_point(objc2_app_kit::NSEvent::mouseLocation()) {
                     // A drop (or a click) on the panel: take focus back for typing.
                     ui.panel.makeKeyAndOrderFront(None);
-                    ui.panel.makeFirstResponder(Some(&ui.field));
+                    c.focus_field_at_end();
                 } else {
                     c.hide();
                 }
@@ -615,8 +615,17 @@ impl Controller {
             }
         }
         self.files_changed();
-        self.ui().panel.makeFirstResponder(Some(&self.ui().field));
+        self.focus_field_at_end();
         true
+    }
+
+    /// Focus the input with the caret after its text (focusing selects it all).
+    fn focus_field_at_end(&self) {
+        let ui = self.ui();
+        ui.panel.makeFirstResponder(Some(&ui.field));
+        if let Some(editor) = ui.field.currentEditor() {
+            editor.setSelectedRange(objc2_foundation::NSRange::new(ui.field.stringValue().length(), 0));
+        }
     }
 
     fn remove_file(&self, index: usize) {
@@ -1105,6 +1114,7 @@ fn describe(node: &barkley_core::Node) -> String {
         Node::Bubble { child, .. } => format!("bubble({})", describe(child)),
         Node::Quote { child } => format!("quote({})", describe(child)),
         Node::Spinner { label } => format!("spinner({})", label.as_deref().unwrap_or("")),
+        Node::Image { path, .. } => format!("image({path})"),
         Node::Divider => "divider".into(),
         Node::Unknown => "unknown".into(),
     }

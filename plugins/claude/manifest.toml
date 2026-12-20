@@ -1,6 +1,6 @@
 name = "Claude"
-# `cl <question>` starts a conversation; `cl` alone lists the running ones.
-keyword = "cl"
+# `c <question>` starts a conversation; `c` alone lists the running ones.
+keyword = "c"
 run = "./barkley-claude"
 # Conversations live in this process, so it must stay running.
 persistent = true

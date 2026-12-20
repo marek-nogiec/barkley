@@ -11,8 +11,9 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send}
 use objc2_app_kit::{
     NSBezierPath, NSBox, NSBoxType, NSColor, NSControlSize, NSFont, NSFontAttributeName,
     NSFontDescriptorSymbolicTraits, NSFontDescriptorSystemDesignSerif, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTextField, NSUnderlineStyleAttributeName, NSView,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSLinkAttributeName, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTextField,
+    NSUnderlineStyleAttributeName, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect, NSSize,
@@ -260,6 +261,7 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64, blocks: &mut Vec<Block>
             wrap.addSubview(&inner.view);
             Built { view: Retained::into_super(wrap), size, align: Align::Leading }
         }
+        Node::Image { path, align } => image_view(mtm, path, *align, width),
         Node::Spinner { label } => {
             let row = Flipped::new(mtm, NSSize::new(width, 20.0));
             row.addSubview(&spinner(mtm, NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(16.0, 16.0))));
@@ -496,6 +498,34 @@ fn styled(
         }
     }
     out
+}
+
+/// The tallest a picture in a view gets, and its corner radius.
+const IMAGE_MAX_H: f64 = 180.0;
+const IMAGE_RADIUS: f64 = 12.0;
+
+/// A picture from `path`, scaled down to fit (never up), with rounded corners.
+/// A file that won't load shows as "📎 name".
+fn image_view(mtm: MainThreadMarker, path: &str, align: Align, width: f64) -> Built {
+    let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path));
+    let Some(image) = image.filter(|i| i.size().width > 0.0 && i.size().height > 0.0) else {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let mut b = text_view(mtm, &format!("📎 {name}"), TextStyle::Secondary, align, false, width);
+        b.align = align;
+        return b;
+    };
+    let natural = image.size();
+    let scale = (width * 0.6 / natural.width).min(IMAGE_MAX_H / natural.height).min(1.0);
+    let size = NSSize::new((natural.width * scale).round(), (natural.height * scale).round());
+    let view = NSImageView::imageViewWithImage(&image, mtm);
+    view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    view.setFrame(NSRect::new(NSPoint::ZERO, size));
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setCornerRadius(IMAGE_RADIUS);
+        layer.setMasksToBounds(true);
+    }
+    Built { view: Retained::into_super(Retained::into_super(view)), size, align }
 }
 
 /// How far a list item's text sits from its marker, and each nesting level.

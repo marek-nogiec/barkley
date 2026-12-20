@@ -22,7 +22,7 @@ pub enum Speaker {
 /// A message as the elements Barkley draws.
 pub fn expand(from: Speaker, text: &str) -> Node {
     match from {
-        Speaker::User => Node::bubble(question(text), Align::Trailing),
+        Speaker::User => user_message(text),
         Speaker::Assistant => Node::Column { children: blocks(text), gap: 8 },
     }
 }
@@ -236,6 +236,81 @@ pub fn base64(bytes: &[u8]) -> String {
 }
 
 /// Attached files by name only: the path is noise in a bubble.
+/// Your message: its text in a bubble, attached images under it as
+/// pictures, other files as "📎 name" lines in the bubble. Attachments are
+/// `📎 ` lines or file paths in the text (as Claude Code gets dropped files,
+/// spaces escaped), when the file exists.
+fn user_message(text: &str) -> Node {
+    let (text, files) = attachments(text);
+    let (images, others): (Vec<String>, Vec<String>) = files.into_iter().partition(|f| is_image(f));
+    let mut text = text;
+    for f in &others {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(FILE_MARK);
+        text.push_str(f.rsplit('/').next().unwrap_or(f));
+    }
+    let mut children = Vec::new();
+    if !text.is_empty() {
+        children.push(Node::bubble(question(&text), Align::Trailing));
+    }
+    children.extend(images.into_iter().map(|p| Node::image(p, Align::Trailing)));
+    match children.len() {
+        1 => children.remove(0),
+        _ => Node::Column { children, gap: 6 },
+    }
+}
+
+/// A message's text without its attachments, and the attached files' paths.
+fn attachments(message: &str) -> (String, Vec<String>) {
+    let (text, mut files) = split_files(message);
+    let mut kept = String::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('/') {
+        let at_word = start == 0 || rest[..start].ends_with(char::is_whitespace);
+        let (path, len) = escaped_path(&rest[start..]);
+        if at_word && std::path::Path::new(&path).is_file() {
+            kept.push_str(&rest[..start]);
+            files.push(path);
+        } else {
+            kept.push_str(&rest[..start + 1]);
+            rest = &rest[start + 1..];
+            continue;
+        }
+        rest = &rest[start + len..];
+    }
+    kept.push_str(rest);
+    if kept == text {
+        return (text, files); // untouched, indentation and all
+    }
+    let kept = kept.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+    (kept.trim().to_string(), files)
+}
+
+/// A path at the start of `s` up to the first unescaped space: the path with
+/// `\ ` unescaped, and its length in `s`.
+fn escaped_path(s: &str) -> (String, usize) {
+    let mut path = String::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if chars.peek().is_some_and(|(_, n)| *n == ' ') => {
+                path.push(' ');
+                chars.next();
+            }
+            c if c.is_whitespace() => return (path, i),
+            c => path.push(c),
+        }
+    }
+    (path, s.len())
+}
+
+fn is_image(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"].contains(&ext.as_str())
+}
+
 fn show_file_names(text: &str) -> String {
     let lines: Vec<String> = text
         .lines()
@@ -303,6 +378,25 @@ pub fn summary(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_message_pulls_out_attached_files() {
+        let dir = std::env::temp_dir().join("barkley chat test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot 1.png");
+        std::fs::write(&png, b"x").unwrap();
+        let png = png.to_string_lossy().to_string();
+        let escaped = png.replace(' ', "\\ ");
+        let (text, files) = attachments(&format!("look at this\n{escaped} and /no/such/file"));
+        assert_eq!(text, "look at this\nand /no/such/file");
+        assert_eq!(files, std::slice::from_ref(&png));
+        assert_eq!(
+            user_message(&escaped),
+            Node::image(png.clone(), Align::Trailing),
+            "a message that's only a picture shows only the picture"
+        );
+        assert_eq!(attachments("a/b and 1/2"), ("a/b and 1/2".to_string(), vec![]));
+    }
 
     #[test]
     fn reply_splits_into_paragraphs_and_code() {

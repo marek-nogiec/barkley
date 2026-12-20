@@ -274,6 +274,7 @@ fn convert_node(n: proto::Node, dir: &Path, plugin: &str) -> Node {
         proto::Node::Tool { name, detail, result, error, running } => {
             convert_node(proto::chat::expand_tool(&name, &detail, result.as_deref(), error, running), dir, plugin)
         }
+        proto::Node::Image { path, align } => Node::Image { path, align },
         proto::Node::Spinner { label } => Node::Spinner { label },
         proto::Node::Divider => Node::Divider,
         proto::Node::Unknown => Node::Unknown,
