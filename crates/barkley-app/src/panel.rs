@@ -764,7 +764,8 @@ impl PanelUi {
         let row_x = if pinned { FIELD_X + pill_w + 10.0 } else { FIELD_X };
         let line = self.line_height();
         let one_line = self.text_height(WIDTH - row_x - right) <= line;
-        let expanded = !one_line || !self.chips.borrow().is_empty();
+        // Chats always use the roomy layout; search expands only when it needs to.
+        let expanded = self.chat_input.get() || !one_line || !self.chips.borrow().is_empty();
         self.strip.setHidden(!expanded);
 
         let (bar, field_frame) = if expanded {
