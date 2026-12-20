@@ -290,7 +290,12 @@ impl Controller {
         if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
             return false; // move the caret between lines
         }
-        if cmd == sel!(moveUp:) && self.can_recall() {
+        if let Some(key) = key_name(cmd).filter(|k| self.view_wants_key(k)) {
+            self.send_key(key);
+        } else if cmd == sel!(moveRight:) && !scoped && self.caret_at_end() && self.selected_enters() {
+            // → on a row that opens something (a chat): open it, like Enter.
+            self.run_selected();
+        } else if cmd == sel!(moveUp:) && self.can_recall() {
             self.recall();
         } else if cmd == sel!(moveUp:) && !rows && self.ui().block_count() > 0 {
             self.move_block(-1);
@@ -447,7 +452,7 @@ impl Controller {
             Some(text) => (Event::Submit, text),
             None => (Event::Query, String::new()),
         };
-        self.request(Source::Scoped { plugin, scope, event, text, files: Vec::new() });
+        self.request(Source::Scoped { plugin, scope, event, text, files: Vec::new(), key: None });
     }
 
     /// Enter in a scope: send the field's text to its plugin.
@@ -467,7 +472,7 @@ impl Controller {
         self.set_field("");
         let files = std::mem::take(&mut *self.ivars().files.borrow_mut());
         self.files_changed();
-        self.request(Source::Scoped { plugin, scope, event: Event::Submit, text, files });
+        self.request(Source::Scoped { plugin, scope, event: Event::Submit, text, files, key: None });
     }
 
     /// ↑ takes queued text back: the view offers it, the input is empty and
@@ -480,9 +485,44 @@ impl Controller {
     }
 
     /// Ask the plugin for its last queued text; its answer puts it in the input.
+    fn view_wants_key(&self, key: &str) -> bool {
+        self.ivars().scope.borrow().is_some() && self.ivars().view.borrow().keys.iter().any(|k| k == key)
+    }
+
+    /// One of the view's `keys`: the plugin handles it.
+    fn send_key(&self, key: &str) {
+        let Some((plugin, scope)) = self.scope_ids() else { return };
+        let text = self.ui().field.stringValue().to_string();
+        let key = Some(key.to_string());
+        self.request(Source::Scoped { plugin, scope, event: Event::Key, text, files: Vec::new(), key });
+    }
+
+    /// The caret is after the last character (nothing selected).
+    fn caret_at_end(&self) -> bool {
+        let ui = self.ui();
+        let len = ui.field.stringValue().length();
+        ui.field.currentEditor().is_none_or(|e| {
+            let r = e.selectedRange();
+            r.length == 0 && r.location == len
+        })
+    }
+
+    fn selected_enters(&self) -> bool {
+        let row = self.ui().table.selectedRow();
+        row >= 0
+            && self.ivars().items.borrow().get(row as usize).is_some_and(|i| matches!(i.action, Action::Enter { .. }))
+    }
+
     fn recall(&self) {
         let Some((plugin, scope)) = self.scope_ids() else { return };
-        self.request(Source::Scoped { plugin, scope, event: Event::Recall, text: String::new(), files: Vec::new() });
+        self.request(Source::Scoped {
+            plugin,
+            scope,
+            event: Event::Recall,
+            text: String::new(),
+            files: Vec::new(),
+            key: None,
+        });
     }
 
     fn scope_ids(&self) -> Option<(String, String)> {
@@ -502,8 +542,8 @@ impl Controller {
         if let Some(delay) = refresh {
             // Same token: any newer request cancels the refresh.
             let source = match (source.refresh(), self.scope_ids()) {
-                (Source::Scoped { event, text, files, .. }, Some((plugin, scope))) => {
-                    Source::Scoped { plugin, scope, event, text, files }
+                (Source::Scoped { event, text, files, key, .. }, Some((plugin, scope))) => {
+                    Source::Scoped { plugin, scope, event, text, files, key }
                 }
                 (other, _) => other,
             };
@@ -688,7 +728,14 @@ impl Controller {
     fn query_changed(&self) {
         let text = self.ui().field.stringValue().to_string();
         if let Some((plugin, scope)) = self.scope_ids() {
-            return self.request(Source::Scoped { plugin, scope, event: Event::Query, text, files: Vec::new() });
+            return self.request(Source::Scoped {
+                plugin,
+                scope,
+                event: Event::Query,
+                text,
+                files: Vec::new(),
+                key: None,
+            });
         }
         if self.ivars().pin.borrow().is_none() && self.try_pin(&text) {
             return self.query_changed();
@@ -724,6 +771,7 @@ impl Controller {
         self.ivars().selected.set(None);
         ui.table.reloadData();
         ui.set_placeholder(view.placeholder.as_deref().unwrap_or(PLACEHOLDER));
+        ui.set_footer(view.footer.as_deref());
         ui.show_view(self.mtm(), &view, self.ivars().shown.get());
         // In a scope, rows wait for the arrows, so Enter still submits.
         if let Some(row) = keep {
@@ -1138,6 +1186,11 @@ pub fn drop_files(paths: Vec<String>) -> bool {
 
 pub fn remove_file(index: usize) {
     with(|c| c.remove_file(index));
+}
+
+/// The name a view's `keys` use for an editing command, e.g. ⇧⇥ → "shift+tab".
+fn key_name(cmd: Sel) -> Option<&'static str> {
+    (cmd == sel!(insertBacktab:)).then_some("shift+tab")
 }
 
 pub fn clear_input() -> bool {

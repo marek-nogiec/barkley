@@ -61,6 +61,9 @@ pub struct Request {
     /// With [`Event::Submit`]: files you dropped on the input, as absolute paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// With [`Event::Key`]: which key, e.g. `"shift+tab"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Why Barkley is asking.
@@ -77,6 +80,8 @@ pub enum Event {
     /// ↑ or ⌫ in the empty input of a view with `recall`: hand back the last
     /// queued text (in the answer's `input`) and forget it.
     Recall,
+    /// One of the view's `keys` was pressed; the request's `key` names it.
+    Key,
 }
 
 impl Event {
@@ -126,6 +131,13 @@ pub struct View {
     /// Replaces the input's text, e.g. the message a [`Event::Recall`] took back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// A small line under the input, e.g. a mode and how to change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
+    /// Keys the plugin handles while its view shows, e.g. `"shift+tab"`:
+    /// pressing one sends [`Event::Key`] with its name in `key`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
 }
 
 /// One element of a view.
@@ -268,6 +280,17 @@ impl View {
     /// Put `text` in the input.
     pub fn input(mut self, text: impl Into<String>) -> Self {
         self.input = Some(text.into());
+        self
+    }
+
+    pub fn footer(mut self, text: impl Into<String>) -> Self {
+        self.footer = Some(text.into());
+        self
+    }
+
+    /// Ask for `key` presses (see [`View::keys`]).
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.keys.push(key.into());
         self
     }
 
@@ -512,6 +535,7 @@ pub fn run_view(mut f: impl FnMut(&Request) -> View) {
             scope: std::env::var("BARKLEY_SCOPE").ok(),
             event: Event::Query,
             files: Vec::new(),
+            key: None,
         };
         let out = Output::from(f(&req));
         println!("{}", serde_json::to_string(&out).expect("view serializes"));
@@ -531,7 +555,9 @@ impl From<View> for Output {
                 scope: None,
                 recall: false,
                 input: None,
-            } => Output { items, view: None },
+                footer: None,
+                keys,
+            } if keys.is_empty() => Output { items, view: None },
             view => Output { items: Vec::new(), view: Some(view) },
         }
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use barkley_core::{Dispatcher, Event, View};
+use barkley_core::{Dispatcher, Event, View, ViewRequest};
 use dispatch2::DispatchQueue;
 
 /// What produced a view, so it can be asked for again.
@@ -16,8 +16,8 @@ pub enum Source {
     /// The search field, routed by keyword or to every plugin.
     Search(String),
     /// Input that belongs to a plugin's scope.
-    /// `files`: dropped files sent with a submit.
-    Scoped { plugin: String, scope: String, event: Event, text: String, files: Vec<String> },
+    /// `files`: dropped files sent with a submit; `key`: the key of an `Event::Key`.
+    Scoped { plugin: String, scope: String, event: Event, text: String, files: Vec<String>, key: Option<String> },
 }
 
 impl Source {
@@ -31,6 +31,7 @@ impl Source {
                 event: Event::Refresh,
                 text: text.clone(),
                 files: Vec::new(),
+                key: None,
             },
         }
     }
@@ -47,8 +48,15 @@ pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>
         }
         let view = match &source {
             Source::Search(text) => dispatcher.search(text),
-            Source::Scoped { plugin, scope, event, text, files } => {
-                dispatcher.scoped(plugin, scope, *event, text, files)
+            Source::Scoped { plugin, scope, event, text, files, key } => {
+                let req = ViewRequest {
+                    query: text.clone(),
+                    scope: Some(scope.clone()),
+                    event: *event,
+                    files: files.clone(),
+                    key: key.clone(),
+                };
+                dispatcher.scoped(plugin, &req)
             }
         };
         if current.load(Ordering::SeqCst) != token {

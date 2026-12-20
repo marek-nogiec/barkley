@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 use crate::matcher::Matcher;
-use crate::plugin::{Event, Item, Node, Plugin, Query, View, ViewRequest};
+use crate::plugin::{Item, Node, Plugin, Query, View, ViewRequest};
 
 pub const MAX_RESULTS: usize = 9;
 
@@ -72,14 +72,14 @@ impl Dispatcher {
     }
 
     /// The view of plugin `plugin_id` for input that belongs to its `scope`.
-    pub fn scoped(&self, plugin_id: &str, scope: &str, event: Event, text: &str, files: &[String]) -> View {
+    /// `req` for plugin `plugin_id` (its `scope` set): what the scope shows.
+    pub fn scoped(&self, plugin_id: &str, req: &ViewRequest) -> View {
         let Some(plugin) = self.plugin(plugin_id) else {
             return View::error("Plugin isn't loaded", plugin_id);
         };
-        let req = ViewRequest { query: text.to_string(), scope: Some(scope.to_string()), event, files: files.to_vec() };
-        let mut view = plugin.view(&req);
+        let mut view = plugin.view(req);
         if let Some(items) = view.items_mut() {
-            rank(items, text);
+            rank(items, &req.query);
         }
         view
     }
@@ -149,7 +149,7 @@ fn group(items: &mut [Item]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::Action;
+    use crate::plugin::{Action, Event};
 
     struct Fixed {
         id: &'static str,
@@ -307,8 +307,19 @@ mod tests {
     #[test]
     fn scoped_requests_reach_the_plugin() {
         let d = Dispatcher::new(vec![p("chat", Some("cl"), false, vec![])]);
-        let v = d.scoped("chat", "c1", Event::Submit, "hi", &[]);
+        let v = d.scoped(
+            "chat",
+            &ViewRequest {
+                query: "hi".into(),
+                scope: Some("c1".into()),
+                event: Event::Submit,
+                ..ViewRequest::default()
+            },
+        );
         assert!(matches!(&v.above, Some(Node::Text { text, .. }) if text == "Submit Some(\"c1\") hi"), "{v:?}");
-        assert!(d.scoped("missing", "c1", Event::Query, "", &[]).items()[0].is_error);
+        assert!(
+            d.scoped("missing", &ViewRequest { scope: Some("c1".into()), ..ViewRequest::default() }).items()[0]
+                .is_error
+        );
     }
 }

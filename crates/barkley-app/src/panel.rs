@@ -67,6 +67,8 @@ const GLASS_TINT: f64 = 0.55;
 const GLASS_TINT_CHAT: f64 = 0.78;
 /// Room under an expanded input's text (or its files), like the top of the panel's content.
 const INPUT_BOTTOM: f64 = 16.0;
+/// The line under the input (a view's `footer`).
+const FOOTER_H: f64 = 16.0;
 /// The expanded input's header strip, and the icon and pill in it.
 const STRIP_H: f64 = 32.0;
 const ICON_SMALL: f64 = 15.0;
@@ -343,6 +345,8 @@ pub struct PanelUi {
     chips: RefCell<Vec<Retained<attach::Chip>>>,
     /// In a chat the input is smaller text with roomier lines (search stays big).
     chat_input: Cell<bool>,
+    /// A small line under the input (the view's `footer`), hidden without one.
+    footer: Retained<NSTextField>,
     /// Window height (the screen's visible height).
     win_h: Cell<f64>,
     /// Over the bottom of `above` once you've scrolled up: jumps back down.
@@ -499,6 +503,12 @@ impl PanelUi {
         pill.addSubview(&pill_label);
         bar.addSubview(&pill);
 
+        let footer = label(mtm, "", 12.0, NSRect::ZERO);
+        footer.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        footer.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        footer.setHidden(true);
+        bar.addSubview(&footer);
+
         let tray = FlippedView::new(mtm, NSRect::ZERO);
         let tray_bg = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
         tray_bg.setBoxType(NSBoxType::Custom);
@@ -568,6 +578,7 @@ impl PanelUi {
             tray_bg,
             chips: RefCell::new(Vec::new()),
             chat_input: Cell::new(false),
+            footer,
             win_h: Cell::new(WINDOW_H_FALLBACK),
             to_bottom,
         };
@@ -641,6 +652,17 @@ impl PanelUi {
             self.tray.addSubview(chip);
         }
         *self.chips.borrow_mut() = chips;
+        self.fit_field(false);
+    }
+
+    /// The line under the input, or none.
+    pub fn set_footer(&self, text: Option<&str>) {
+        let text = text.filter(|t| !t.is_empty());
+        if text.is_none() && self.footer.isHidden() {
+            return;
+        }
+        self.footer.setStringValue(&NSString::from_str(text.unwrap_or_default()));
+        self.footer.setHidden(text.is_none());
         self.fit_field(false);
     }
 
@@ -776,6 +798,11 @@ impl PanelUi {
                 self.tray.setHidden(false);
                 bottom += 14.0 - INPUT_BOTTOM + tray_h + INPUT_BOTTOM;
             }
+            if !self.footer.isHidden() {
+                let y = bottom - INPUT_BOTTOM + 2.0;
+                self.footer.setFrame(NSRect::new(NSPoint::new(24.0, y), NSSize::new(WIDTH - 48.0, FOOTER_H)));
+                bottom += FOOTER_H;
+            }
             (bottom, field)
         } else {
             self.pill.setCornerRadius(PILL_H / 2.0);
@@ -795,7 +822,15 @@ impl PanelUi {
                 NSPoint::new(row_x, ((FIELD_H - line) / 2.0).round()),
                 NSSize::new(WIDTH - row_x - right, line),
             );
-            (FIELD_H, field)
+            let mut bar = FIELD_H;
+            if !self.footer.isHidden() {
+                // Under the text, in the bar's bottom padding.
+                let y = field.origin.y + field.size.height + 2.0;
+                self.footer
+                    .setFrame(NSRect::new(NSPoint::new(row_x + 2.0, y), NSSize::new(WIDTH - row_x - right, FOOTER_H)));
+                bar = bar.max(y + FOOTER_H + 12.0);
+            }
+            (bar, field)
         };
         self.field.setFrame(field_frame);
         let layout = self.layout.get();

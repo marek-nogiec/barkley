@@ -139,6 +139,8 @@ pub struct ViewRequest {
     pub event: Event,
     /// Dropped files (absolute paths), sent with a submit.
     pub files: Vec<String>,
+    /// With `Event::Key`: which key.
+    pub key: Option<String>,
 }
 
 impl ViewRequest {
@@ -161,6 +163,10 @@ pub struct View {
     pub recall: bool,
     /// Replaces the input's text.
     pub input: Option<String>,
+    /// A small line under the input.
+    pub footer: Option<String>,
+    /// Keys the plugin handles (sent as `Event::Key`).
+    pub keys: Vec<String>,
 }
 
 /// One element; see `barkley_plugin::Node`.

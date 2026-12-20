@@ -46,6 +46,8 @@ System Settings → General → Login Items.
 | ← on an empty input in a plugin's list | out to plain search |
 | Drop files on the panel in a chat | attached to your next message, shown as chips under the text (✕ on hover removes one) |
 | ⌘V in a chat with a copied file or image | attached the same way (copied text still pastes as text) |
+| → at the end of the input, on a row that opens a chat | opens it, like Enter |
+| ⇧⇥ in a Herdr chat | cycles Claude's mode (shown under the input) |
 | ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
@@ -329,8 +331,10 @@ typed. Unknown elements show a short note, so a plugin built for a newer Barkley
 
 View fields: `placeholder` for the input, `busy` (spinner in the input bar), `refresh_ms` (ask again
 after that long; how progress and streaming show up), `scope` (below), `recall: true` (there's queued
-text: ↑ or ⌫ in the empty input sends `"event": "recall"`, and the plugin hands the text back) and `input`
-(replaces the input's text, e.g. what a recall took back).
+text: ↑ or ⌫ in the empty input sends `"event": "recall"`, and the plugin hands the text back), `input`
+(replaces the input's text, e.g. what a recall took back), `footer` (a small line under the input, e.g.
+a mode) and `keys` (keys the plugin handles, e.g. `["shift+tab"]`: pressing one sends
+`"event": "key"` with `"key": "shift+tab"`).
 
 **Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
 leave (⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing

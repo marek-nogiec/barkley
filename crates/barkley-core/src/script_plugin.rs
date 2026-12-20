@@ -180,6 +180,7 @@ impl ScriptPlugin {
             scope: req.scope.clone(),
             event: req.event,
             files: req.files.clone(),
+            key: req.key.clone(),
         };
         let req = serde_json::to_string(&req).expect("serializes");
         if writeln!(p.stdin, "{req}").and_then(|()| p.stdin.flush()).is_err() {
@@ -233,6 +234,7 @@ fn event_name(e: Event) -> &'static str {
         Event::Submit => "submit",
         Event::Refresh => "refresh",
         Event::Recall => "recall",
+        Event::Key => "key",
     }
 }
 
@@ -249,6 +251,8 @@ fn convert_view(items: Vec<proto::Item>, view: Option<proto::View>, dir: &Path, 
         scope: v.scope,
         recall: v.recall,
         input: v.input,
+        footer: v.footer,
+        keys: v.keys,
     }
 }
 

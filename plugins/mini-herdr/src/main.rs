@@ -85,7 +85,10 @@ fn main() {
         let before = queues.get(terminal).cloned().unwrap_or_default();
         let queue = queues.entry(terminal.to_string()).or_default();
         let mut recalled = None;
-        if req.event == Event::Recall {
+        if req.event == Event::Key && req.key.as_deref() == Some("shift+tab") {
+            // Claude Code's own mode switch: default → accept edits → plan → …
+            error = cycle_mode(terminal).err();
+        } else if req.event == Event::Recall {
             recalled = queue.pop_back();
         } else if req.event == Event::Submit && !text.is_empty() {
             // While Claude shows a menu, what you send picks an answer.
@@ -108,7 +111,11 @@ fn main() {
             // Claude is free again: the oldest queued message goes now.
             send(terminal, &next, sent, &failures);
         }
-        let view = chat.view(sent, menu, queue, error);
+        let view = chat.view(sent, menu, queue, error).key("shift+tab");
+        let view = match read_screen(terminal, 0).ok().as_deref().and_then(mode_line) {
+            Some(mode) => view.footer(mode),
+            None => view,
+        };
         if *queue != before {
             queues.retain(|_, q| !q.is_empty());
             save_queues(queues);
@@ -362,6 +369,33 @@ fn save_queues(queues: &HashMap<String, VecDeque<String>>) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = serde_json::to_string(queues).map(|json| std::fs::write(path, json));
+}
+
+/// Press ⇧⇥ in Claude Code's terminal. `hc` checks key names before sending
+/// anything, so a name it doesn't know is safe to retry with another.
+fn cycle_mode(terminal: &str) -> Result<(), String> {
+    hc(&["keys", terminal, "shift+tab"]).or_else(|_| hc(&["keys", terminal, "backtab"])).map(|_| ())
+}
+
+/// Claude Code's mode line (above its input), for the footer:
+/// "⏵⏵ bypass permissions on (⇧⇥ to cycle) · PR #11". Hints for keys that
+/// only work in the terminal are dropped.
+fn mode_line(screen: &str) -> Option<String> {
+    let line =
+        screen.lines().rev().take(12).find(|l| l.contains("shift+tab to cycle") || l.contains("for shortcuts"))?;
+    let parts: Vec<&str> = line
+        .trim()
+        .trim_matches('│')
+        .split(" · ")
+        .map(str::trim)
+        .filter(|p| {
+            !p.is_empty() && !p.starts_with("esc to") && !p.contains("for shortcuts") && !p.starts_with("ctrl+")
+        })
+        .collect();
+    let mode = if line.contains("shift+tab to cycle") { None } else { Some("⏵ default mode (⇧⇥ to cycle)") };
+    let mut out: Vec<String> = mode.into_iter().map(str::to_string).collect();
+    out.extend(parts.iter().map(|p| p.replace("(shift+tab to cycle)", "(⇧⇥ to cycle)")));
+    (!out.is_empty()).then(|| out.join(" · "))
 }
 
 /// `text` then the dropped files' paths, as a terminal drop types them
@@ -992,6 +1026,15 @@ mod tests {
         let screen = "⏺ Done.\n\n· Channeling… (11s · ↓ 925 tokens)      │\n  ⎿ Tip: use /plan\n────\n❯ \n";
         assert_eq!(spinner_line(screen).as_deref(), Some("Channeling… (11s · ↓ 925 tokens)"));
         assert_eq!(spinner_line("❯ hello…\n• a list item"), None);
+    }
+
+    #[test]
+    fn mode_line_for_the_footer() {
+        let screen =
+            "output\n────\n> \n────\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · PR #11 · esc to interrupt\n";
+        assert_eq!(mode_line(screen).as_deref(), Some("⏵⏵ bypass permissions on (⇧⇥ to cycle) · PR #11"));
+        assert_eq!(mode_line("> \n  ? for shortcuts\n").as_deref(), Some("⏵ default mode (⇧⇥ to cycle)"));
+        assert_eq!(mode_line("just a shell\n$ "), None);
     }
 
     #[test]
