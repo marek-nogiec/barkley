@@ -4,6 +4,9 @@ keyword = "h"
 run = "./barkley-mini-herdr"
 # Keeps queued messages and background sends between requests.
 persistent = true
+# Each request runs several `hc` calls (and ↑ waits for Claude's input box), so
+# allow more than the default; a timeout kills the process and its state.
+timeout_ms = 8000
 
 # Talks to the Herdr app's CLIs (`hc`, `herdr-app`) in ~/.local/bin. Override in config.toml, e.g.:
 # [plugin.mini-herdr.env]

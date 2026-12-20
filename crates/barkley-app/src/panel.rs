@@ -201,7 +201,7 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            controller::drop_files(attach::dragged_files(sender))
+            controller::drop_files(attach::dragged_files(sender).iter().map(|p| attach::keep(p)).collect())
         }
     }
 );

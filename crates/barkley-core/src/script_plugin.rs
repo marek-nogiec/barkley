@@ -383,7 +383,13 @@ pub fn load_all(dirs: &[PathBuf], overrides: &BTreeMap<String, PluginOverride>) 
                         p.keyword().unwrap_or_default(),
                         q.id()
                     ));
-                    continue;
+                    // A fallback still works without its keyword (web search
+                    // for unmatched queries); anything else would run on every
+                    // keystroke without one, so it's left out.
+                    if !p.manifest.fallback {
+                        continue;
+                    }
+                    p.apply(&PluginOverride { keyword: Some(String::new()), ..Default::default() });
                 }
                 plugins.push(p);
             }
@@ -670,6 +676,12 @@ done
         let o = [("b".to_string(), PluginOverride { keyword: Some("bb".into()), ..Default::default() })].into();
         let (plugins, errors) = load_all(std::slice::from_ref(&root), &o);
         assert_eq!((plugins.len(), errors.len()), (3, 0));
+        // A clashing fallback stays, without its keyword.
+        std::fs::write(root.join("b/manifest.toml"), "name = \"b\"\nkeyword = \"g\"\nfallback = true\nrun = \"./x\"\n")
+            .unwrap();
+        let (plugins, errors) = load_all(std::slice::from_ref(&root), &BTreeMap::new());
+        let b = plugins.iter().find(|p| p.id() == "b").expect("fallback kept");
+        assert_eq!((b.keyword(), errors.len()), (None, 1));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

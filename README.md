@@ -245,7 +245,7 @@ at `timeout_ms`.
 
 ```toml
 name = "Echo"
-keyword = "echo"     # optional, unique; without it the plugin sees every keyword-less query
+keyword = "echo"     # optional, unique (a clash leaves out the later plugin, or keeps a fallback without its keyword); without it the plugin sees every keyword-less query
 run = "./run.sh"     # relative to the plugin folder, exec'd directly (needs chmod +x)
 timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched

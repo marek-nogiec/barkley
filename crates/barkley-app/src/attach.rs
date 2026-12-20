@@ -24,7 +24,8 @@ const THUMB: f64 = 20.0;
 const CLOSE: f64 = 15.0;
 const NAME_MAX_W: f64 = 180.0;
 
-/// The file paths on a drag, if it carries files.
+/// The file paths on a drag, if it carries files. Called on every mouse
+/// move of a drag, so nothing is copied here: the drop runs [`keep`].
 pub fn dragged_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String> {
     let pb = sender.draggingPasteboard();
     let Some(items) = pb.pasteboardItems() else { return Vec::new() };
@@ -33,7 +34,7 @@ pub fn dragged_files(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<String>
         .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
         .filter_map(|url| NSURL::URLWithString(&url))
         .filter_map(|url| url.path())
-        .map(|p| keep(&p.to_string()))
+        .map(|p| p.to_string())
         .collect()
 }
 

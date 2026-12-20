@@ -225,14 +225,17 @@ fn default_gap() -> u32 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextStyle {
-    #[default]
-    Body,
     /// Smaller and dimmer.
     Secondary,
     Error,
     /// Long-form reading: the system serif (New York), a little larger, with
     /// roomier lines. Chat messages use it.
     Reading,
+    /// Also what an older app shows for a style it doesn't know (`other`
+    /// has to be the last variant).
+    #[default]
+    #[serde(other)]
+    Body,
 }
 
 impl TextStyle {
@@ -244,9 +247,11 @@ impl TextStyle {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {
-    #[default]
-    Leading,
     Trailing,
+    /// Also an unknown alignment, in an older app.
+    #[default]
+    #[serde(other)]
+    Leading,
 }
 
 impl Align {
@@ -411,8 +416,6 @@ pub struct Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Nothing happening: grey.
-    Idle,
     /// Busy: green, pulsing.
     Running,
     /// Needs you (a question, a permission): orange.
@@ -421,6 +424,10 @@ pub enum Status {
     Done,
     /// Red.
     Error,
+    /// Nothing happening: grey. Also what an older app shows for a status it
+    /// doesn't know (`other` has to be the last variant).
+    #[serde(other)]
+    Idle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,6 +612,14 @@ pub fn serve_view(input: impl std::io::BufRead, mut output: impl std::io::Write,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_style_align_and_status_fall_back() {
+        let style: TextStyle = serde_json::from_str("\"shiny\"").unwrap();
+        let align: Align = serde_json::from_str("\"center\"").unwrap();
+        let status: Status = serde_json::from_str("\"paused\"").unwrap();
+        assert_eq!((style, align, status), (TextStyle::Body, Align::Leading, Status::Idle));
+    }
 
     #[test]
     fn round_trips_every_shape() {

@@ -115,7 +115,8 @@ fn merge(mut views: Vec<View>) -> View {
             merged.below = view.below;
         }
     }
-    if merged.below.is_none() && !items.is_empty() {
+    // Rows win over another plugin's custom view, so none are dropped silently.
+    if !items.is_empty() {
         merged.below = Some(Node::List(items));
     }
     merged

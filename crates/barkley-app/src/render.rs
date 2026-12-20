@@ -728,7 +728,10 @@ fn link_at(rest: &str, prev: Option<char>) -> Option<(String, String, usize)> {
         let url_start = &after[close + 2..];
         let end = url_start.find(')')?;
         let url = &url_start[..end];
-        if label.contains('\n') || url.contains(char::is_whitespace) || url.is_empty() {
+        // Only web and mail links open: a reply can quote fetched pages, and a
+        // harmless label over file:// or an app's scheme would launch things.
+        let safe = ["https://", "http://", "mailto:"].iter().any(|p| url.starts_with(p));
+        if label.contains('\n') || url.contains(char::is_whitespace) || !safe {
             return None;
         }
         return Some((label.replace("**", "").replace('`', ""), url.to_string(), 1 + close + 2 + end + 1));
@@ -754,6 +757,14 @@ impl IntoSpan for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        assert!(link_at("[docs](https://x.org)", None).is_some());
+        assert!(link_at("[mail](mailto:a@b.c)", None).is_some());
+        assert!(link_at("[docs](file:///Applications/Tool.app)", None).is_none());
+        assert!(link_at("[docs](someapp://run)", None).is_none());
+    }
 
     fn s(text: &str, bold: bool, italic: bool, code: bool) -> Span {
         Span { text: text.into(), bold, italic, code, link: None }

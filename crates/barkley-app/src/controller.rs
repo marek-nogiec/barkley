@@ -282,10 +282,9 @@ impl Controller {
         *self.ivars().settings.borrow_mut() = settings;
         *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
         *self.ivars().problems.borrow_mut() = problems;
-        self.ivars().scope.borrow_mut().take();
+        self.reset_chat();
         self.ivars().pin.borrow_mut().take();
         if let Some(ui) = self.ivars().ui.get() {
-            ui.set_chat_input(false);
             ui.set_pill(None);
             self.query_changed();
         }
@@ -323,8 +322,12 @@ impl Controller {
         } else if cmd == sel!(cancelOperation:) && self.ui().selected_block().is_some() {
             self.select_block(None);
         } else if cmd == sel!(insertNewline:) {
-            // A selected row runs; in a scope with no rows, Enter submits the text.
-            if self.ui().table.selectedRow() >= 0 || !scoped {
+            // Outside a chat, the selected row runs. In a chat, typed text (or
+            // attached files) is sent, even with a row hovered; a row runs only
+            // from an empty input.
+            let typed =
+                !self.ui().field.stringValue().to_string().trim().is_empty() || !self.ivars().files.borrow().is_empty();
+            if !scoped || (!typed && self.ui().table.selectedRow() >= 0) {
                 self.run_selected();
             } else {
                 self.submit();
@@ -458,6 +461,9 @@ impl Controller {
             self.set_pin(Some(Pin { keyword: p.keyword().unwrap_or("").to_string(), label: p.name().to_string() }));
         }
         *self.ivars().scope.borrow_mut() = Some(Scope { plugin: plugin.clone(), id: scope.clone() });
+        // The list's selection doesn't carry into the chat (Enter would rerun it).
+        unsafe { self.ui().table.deselectAll(None) };
+        self.ivars().selected.set(None);
         self.ui().set_chat_input(true);
         let (event, text) = match submit {
             Some(text) => (Event::Submit, text),
@@ -613,14 +619,8 @@ impl Controller {
     /// Out of the scope, back to the pinned plugin's list (or to plain search
     /// if the plugin has no keyword to pin).
     fn leave_scope(&self) {
-        if self.ivars().scope.borrow_mut().take().is_none() {
+        if !self.reset_chat() {
             return;
-        }
-        self.ui().set_chat_input(false);
-        self.set_quote(None);
-        if !self.ivars().files.borrow().is_empty() {
-            self.ivars().files.borrow_mut().clear();
-            self.files_changed();
         }
         if self.ivars().pin.borrow().as_ref().is_some_and(|p| p.keyword.is_empty()) {
             self.set_pin(None);
@@ -629,8 +629,24 @@ impl Controller {
         self.query_changed();
     }
 
-    /// Files dropped on the panel: attached to the next message, in a chat
-    /// only (elsewhere there's nothing to send them with).
+    /// Out of any chat, dropping what belongs to it: the scope, chat input
+    /// style, quote, attached files and a pending answer. False: wasn't in one.
+    fn reset_chat(&self) -> bool {
+        let was = self.ivars().scope.borrow_mut().take().is_some();
+        self.set_quote(None);
+        if !self.ivars().files.borrow().is_empty() {
+            self.ivars().files.borrow_mut().clear();
+            self.files_changed();
+        }
+        if let Some(ui) = self.ivars().ui.get() {
+            ui.set_chat_input(false);
+            if self.ivars().answering.take().is_some() {
+                ui.field.setEditable(true);
+            }
+        }
+        was
+    }
+
     /// Another app took focus. If that was a click that may become a drag
     /// (a file from Finder), wait for the button to come up: over the panel
     /// it's a drop, so stay; anywhere else, hide as usual.
@@ -660,6 +676,8 @@ impl Controller {
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block) };
     }
 
+    /// Files dropped on the panel: attached to the next message, in a chat
+    /// only (elsewhere there's nothing to send them with).
     fn drop_files(&self, paths: Vec<String>) -> bool {
         if self.ivars().scope.borrow().is_none() || paths.is_empty() {
             return false;
@@ -911,7 +929,14 @@ impl Controller {
         }
         let text = self.ui().field.stringValue().to_string();
         let Some(n) = text.parse::<usize>().ok().filter(|n| (1..=9).contains(n)) else { return false };
-        if n > self.ivars().items.borrow().len() {
+        // Only rows that answer something; others leave the digit as typed text.
+        let answers = self
+            .ivars()
+            .items
+            .borrow()
+            .get(n - 1)
+            .is_some_and(|i| matches!(i.action, Action::Enter { submit: Some(_), .. }));
+        if !answers {
             return false;
         }
         self.set_field("");
@@ -945,8 +970,7 @@ impl Controller {
 
     /// A background action failed: reopen the panel with the reason.
     pub fn action_failed(&self, what: &str, detail: &str) {
-        self.ivars().scope.borrow_mut().take();
-        self.set_quote(None);
+        self.reset_chat();
         self.set_pin(None);
         if !self.ivars().shown.get() {
             self.show();
@@ -1274,11 +1298,13 @@ pub fn view_ready(token: u64, source: Source, view: View) {
 /// At most 3 lines and 240 characters of `text`, with "…" if cut.
 fn quote_preview(text: &str) -> String {
     let text = text.trim();
+    let mut cut = text.lines().count() > 3;
     let mut out: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
     if out.chars().count() > 240 {
         out = out.chars().take(240).collect::<String>().trim_end().to_string();
+        cut = true;
     }
-    if out.len() < text.len() {
+    if cut {
         out.push('…');
     }
     out
@@ -1329,4 +1355,15 @@ pub fn copy_block() -> bool {
 
 pub fn quote_block() -> bool {
     CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.quote_block()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_preview_marks_only_real_cuts() {
+        assert_eq!(quote_preview("one\r\ntwo"), "one\ntwo");
+        assert_eq!(quote_preview("a\nb\nc\nd"), "a\nb\nc…");
+    }
 }

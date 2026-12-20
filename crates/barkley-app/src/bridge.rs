@@ -43,7 +43,11 @@ pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        if current.load(Ordering::SeqCst) != token {
+        // A send, key or take-back acts on the plugin's side, so it always
+        // goes; only its answer is dropped once a newer request exists.
+        let acts = matches!(&source, Source::Scoped { event, .. }
+            if matches!(event, Event::Submit | Event::Key | Event::Recall));
+        if !acts && current.load(Ordering::SeqCst) != token {
             return;
         }
         let view = match &source {

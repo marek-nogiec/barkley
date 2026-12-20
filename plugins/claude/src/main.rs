@@ -1,4 +1,4 @@
-//! `cl <question>`: chat with Claude in the Barkley panel.
+//! `c <question>`: chat with Claude in the Barkley panel.
 //!
 //! Each conversation is one long-running `claude -p` process (Claude Code CLI,
 //! stream-json in and out, driven through the `claude-codes` crate), so it
@@ -63,7 +63,7 @@ fn main() {
                 conv.view()
             }
             None => View::default()
-                .above(Node::styled("This conversation has ended. Start a new one with cl.", TextStyle::Error)),
+                .above(Node::styled("This conversation has ended. Start a new one with c.", TextStyle::Error)),
         }
     });
 }

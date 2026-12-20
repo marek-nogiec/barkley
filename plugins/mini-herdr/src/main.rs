@@ -79,12 +79,26 @@ fn main() {
                 .placeholder("Reply…");
         };
         let message = with_paths(req.query.trim(), &req.files);
-        let text = message.as_str();
+        // A menu row's pick, told apart from a typed number.
+        let (text, picked) = match message.strip_prefix(PICK) {
+            Some(n) => (n, true),
+            None => (message.as_str(), false),
+        };
         let menu = chat.menu();
         let screen = read_screen(terminal, 0).ok().unwrap_or_default();
-        let mut error = failures.lock().ok().and_then(|mut f| f.remove(terminal));
+        // A failed send stays shown until the next one.
+        let mut error = failures
+            .lock()
+            .ok()
+            .and_then(|mut f| if req.event == Event::Submit { f.remove(terminal) } else { f.get(terminal).cloned() });
         let mut guard = lock(&outbox);
         let Outbox { sent, queues, handed } = &mut *guard;
+        // A send that failed isn't pending any more: its bubble goes, the error stays.
+        if error.as_deref().is_some_and(|e| e.starts_with("Not sent"))
+            && sent.as_ref().is_some_and(|s| s.terminal == terminal)
+        {
+            *sent = None;
+        }
         // Claude Code shows its own queue's hint in the input box; once it's
         // gone, Claude took what we handed it (a moment's grace for the send).
         let claude_queued = has_claude_queue(&screen);
@@ -118,6 +132,8 @@ fn main() {
             // number picks it; nothing else is sent until it's answered.
             error = match &menu {
                 Some(menu) => menu.answer(terminal, text).err(),
+                // That menu has gone (answered in Herdr): don't send its number as a prompt.
+                None if picked => Some("That question was already answered.".into()),
                 None if chat.status == "blocked" => {
                     recalled = Some(text.to_string()); // keep it in the input
                     Some("Claude is asking something first: answer it in Herdr, then send this.".into())
@@ -219,10 +235,14 @@ fn hand_over(terminal: &str, text: &str, failures: &Failures) {
         if let Err(e) = hc(&["send", &terminal, &text])
             && let Ok(mut f) = failures.lock()
         {
-            f.insert(terminal, format!("Not sent: {e}"));
+            f.insert(terminal, format!("Not sent: “{text}”: {e}"));
         }
     });
 }
+
+/// Starts what a menu row submits, so a pick of a menu that has since closed
+/// isn't sent to Claude as the prompt "2".
+const PICK: &str = "\u{2063}pick:";
 
 /// Claude Code's input box says it holds queued messages.
 fn has_claude_queue(screen: &str) -> bool {
@@ -261,7 +281,7 @@ fn send(terminal: &str, text: &str, sent: &mut Option<Sent>, failures: &Failures
         if let Err(e) = hc(&["send", &terminal, &text])
             && let Ok(mut f) = failures.lock()
         {
-            f.insert(terminal, format!("Not sent: {e}"));
+            f.insert(terminal, format!("Not sent: “{text}”: {e}"));
         }
     });
 }
@@ -776,7 +796,7 @@ impl Menu {
                 let item = Item::new(label)
                     .symbol(format!("{n}.circle"))
                     .verb("Answer")
-                    .enter_and_submit(terminal, n.to_string());
+                    .enter_and_submit(terminal, format!("{PICK}{n}"));
                 if i == self.cursor { item.tag("Current") } else { item }
             })
             .collect()
@@ -1360,7 +1380,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].tag.as_deref(), Some("Current"));
         assert!(matches!(&rows[2].action,
-            Some(barkley_plugin::Action::Enter { scope, submit: Some(n) }) if scope == "w1:p1" && n == "3"));
+            Some(barkley_plugin::Action::Enter { scope, submit: Some(n) }) if scope == "w1:p1" && *n == format!("{PICK}3")));
     }
 
     #[test]
