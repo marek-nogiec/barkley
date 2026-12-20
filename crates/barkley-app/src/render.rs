@@ -128,8 +128,9 @@ impl Region {
         self.scroll.setDocumentView(Some(&doc));
         doc.scrollPoint(offset);
         // Keep the selection across re-renders (e.g. while a reply streams in).
+        // Only highlighted: scrolling to it is for when you move the selection.
         let keep = self.selected.take().filter(|&i| i < self.block_count());
-        self.select(keep);
+        self.highlight(keep, false);
         height
     }
 
@@ -151,8 +152,12 @@ impl Region {
         self.selected.get()
     }
 
-    /// Highlight block `i` (and scroll to it), or nothing.
+    /// Highlight block `i` and scroll to it, or nothing.
     pub fn select(&self, i: Option<usize>) {
+        self.highlight(i, true);
+    }
+
+    fn highlight(&self, i: Option<usize>, scroll: bool) {
         let blocks = self.blocks.borrow();
         if let Some(old) = self.selected.get().and_then(|o| blocks.get(o)) {
             old.highlight.setFillColor(&NSColor::clearColor());
@@ -161,7 +166,9 @@ impl Region {
         self.selected.set(i);
         if let Some(b) = i.map(|i| &blocks[i]) {
             b.highlight.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.18));
-            b.view.scrollRectToVisible(b.highlight.frame());
+            if scroll {
+                b.view.scrollRectToVisible(b.highlight.frame());
+            }
         }
     }
 
