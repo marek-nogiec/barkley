@@ -274,7 +274,9 @@ impl Controller {
         if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
             return false; // move the caret between lines
         }
-        if cmd == sel!(moveUp:) && !rows && self.ui().block_count() > 0 {
+        if cmd == sel!(moveUp:) && self.can_recall() {
+            self.recall();
+        } else if cmd == sel!(moveUp:) && !rows && self.ui().block_count() > 0 {
             self.move_block(-1);
         } else if cmd == sel!(moveDown:) && !rows && self.ui().selected_block().is_some() {
             self.move_block(1);
@@ -304,9 +306,12 @@ impl Controller {
                 return false;
             }
         } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
-            // ⌫ on an empty input steps out: quote → scope → plugin list → no pin.
+            // ⌫ on an empty input steps out: quote → queued text back into the
+            // input → scope → plugin list → no pin.
             if self.ivars().quote.borrow().is_some() {
                 self.set_quote(None);
+            } else if self.can_recall() {
+                self.recall();
             } else if scoped {
                 self.leave_scope();
             } else if self.ivars().pin.borrow().is_some() {
@@ -425,6 +430,21 @@ impl Controller {
         self.set_quote(None);
         self.set_field("");
         self.request(Source::Scoped { plugin, scope, event: Event::Submit, text });
+    }
+
+    /// ↑ takes queued text back: the view offers it, the input is empty and
+    /// no block is selected.
+    fn can_recall(&self) -> bool {
+        self.ivars().scope.borrow().is_some()
+            && self.ivars().view.borrow().recall
+            && self.ui().field.stringValue().to_string().is_empty()
+            && self.ui().selected_block().is_none()
+    }
+
+    /// Ask the plugin for its last queued text; its answer puts it in the input.
+    fn recall(&self) {
+        let Some((plugin, scope)) = self.scope_ids() else { return };
+        self.request(Source::Scoped { plugin, scope, event: Event::Recall, text: String::new() });
     }
 
     fn scope_ids(&self) -> Option<(String, String)> {
@@ -602,6 +622,9 @@ impl Controller {
 
     fn set_view(&self, view: View) {
         let ui = self.ui();
+        if let Some(text) = &view.input {
+            self.set_field(text);
+        }
         let items = view.items().to_vec();
         let n = items.len();
         let was_empty = self.ivars().items.borrow().is_empty();

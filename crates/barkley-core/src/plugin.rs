@@ -152,6 +152,10 @@ pub struct View {
     pub refresh_ms: Option<u64>,
     pub busy: bool,
     pub scope: Option<String>,
+    /// ↑ in the empty input sends `Event::Recall`.
+    pub recall: bool,
+    /// Replaces the input's text.
+    pub input: Option<String>,
 }
 
 /// One element; see `barkley_plugin::Node`.

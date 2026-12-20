@@ -41,10 +41,11 @@ System Settings → General → Login Items.
 | ⌘1 … ⌘9 | run that row (hold ⌘ to see the numbers) |
 | Esc / click outside | hide |
 | keyword + Space or Tab (`cl `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
-| ⌫ on an empty input | step back: remove a quote, leave a chat for the plugin's list, then remove the pill |
+| ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
 | ⌘C / ⌘R on a selected block | copy it / quote it in your next reply |
+| ↑ or ⌫ in an empty chat input | take back a message queued while the reply is being written, to edit it |
 
 Bundled plugins:
 
@@ -56,7 +57,7 @@ Bundled plugins:
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
 | `cl why is the sky blue`, `cl` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `cl` alone lists them, and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
-| `h`, `h barkley` | Herdr | The Claude chats running in herdr, grouped by project, with their status. Enter opens one as a chat: its transcript above the input, and what you type goes to that Claude. See [Herdr](#herdr). |
+| `h`, `h barkley` | Herdr | The Claude chats running in herdr, grouped by project, with their status. Enter opens one as a chat: its transcript above the input, what you type goes to that Claude, and its permission prompts show as rows to answer. See [Herdr](#herdr). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 
 ## Config
@@ -122,8 +123,11 @@ BARKLEY_CLAUDE_TOOLS = "WebSearch,WebFetch,Read"  # tools it may use without ask
 `h` lists the Claude panes of your herdr session, grouped by project (the repo, or the workspace
 name) in herdr's order, tagged **Working…**, **Needs you** or **Done**. Typing filters them by
 title, project or last reply. Enter opens one: the conversation shows as a chat, refreshed while
-Claude works, and Enter sends what you type with `herdr agent prompt`. When Claude asks for
-permission, the chat shows its screen; answer it in herdr.
+Claude works, and Enter sends what you type with `herdr agent prompt`. What you send while Claude
+works waits in Barkley and goes when it's free; ↑ in the empty input takes it back to edit. When
+Claude shows a menu (a permission request, "trust this folder?"), the chat shows the question and
+its answers as rows: pick one, or type its number. Barkley moves Claude's cursor there with the
+arrow keys and presses Enter.
 
 The transcript comes from Claude Code's session file, found through the session herdr reports for
 the pane or Claude's own `~/.claude/sessions/<pid>.json`. Older Claude Code versions write
@@ -315,7 +319,9 @@ A `list` that is the whole `below` region is the selectable result list.
 typed. Unknown elements show a short note, so a plugin built for a newer Barkley still loads.
 
 View fields: `placeholder` for the input, `busy` (spinner in the input bar), `refresh_ms` (ask again
-after that long; how progress and streaming show up) and `scope` (below).
+after that long; how progress and streaming show up), `scope` (below), `recall: true` (there's queued
+text: ↑ or ⌫ in the empty input sends `"event": "recall"`, and the plugin hands the text back) and `input`
+(replaces the input's text, e.g. what a recall took back).
 
 **Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
 leave (⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing

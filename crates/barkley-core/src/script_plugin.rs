@@ -226,6 +226,7 @@ fn event_name(e: Event) -> &'static str {
         Event::Query => "query",
         Event::Submit => "submit",
         Event::Refresh => "refresh",
+        Event::Recall => "recall",
     }
 }
 
@@ -240,6 +241,8 @@ fn convert_view(items: Vec<proto::Item>, view: Option<proto::View>, dir: &Path, 
         refresh_ms: v.refresh_ms,
         busy: v.busy,
         scope: v.scope,
+        recall: v.recall,
+        input: v.input,
     }
 }
 

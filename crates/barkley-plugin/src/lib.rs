@@ -71,6 +71,9 @@ pub enum Event {
     Submit,
     /// The previous view asked to be refreshed (`refresh_ms`).
     Refresh,
+    /// ↑ or ⌫ in the empty input of a view with `recall`: hand back the last
+    /// queued text (in the answer's `input`) and forget it.
+    Recall,
 }
 
 impl Event {
@@ -113,6 +116,13 @@ pub struct View {
     /// plugin just created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// There's queued text to take back: ↑ or ⌫ in the empty input sends
+    /// [`Event::Recall`] (instead of selecting blocks or leaving the scope).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recall: bool,
+    /// Replaces the input's text, e.g. the message a [`Event::Recall`] took back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
 }
 
 /// One element of a view.
@@ -226,6 +236,18 @@ impl View {
 
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
+        self
+    }
+
+    /// Whether ↑ in the empty input can take queued text back ([`Event::Recall`]).
+    pub fn recall(mut self, recall: bool) -> Self {
+        self.recall = recall;
+        self
+    }
+
+    /// Put `text` in the input.
+    pub fn input(mut self, text: impl Into<String>) -> Self {
+        self.input = Some(text.into());
         self
     }
 
@@ -456,6 +478,8 @@ impl From<View> for Output {
                 refresh_ms: None,
                 busy: false,
                 scope: None,
+                recall: false,
+                input: None,
             } => Output { items, view: None },
             view => Output { items: Vec::new(), view: Some(view) },
         }

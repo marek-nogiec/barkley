@@ -5,6 +5,7 @@
 //! keeps going while the panel is hidden. `cl` alone lists the conversations.
 //! Everything lives in this persistent plugin process; quitting Barkley ends them.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -50,6 +51,11 @@ fn main() {
                 if submit {
                     conv.send(text.to_string());
                 }
+                if req.event == Event::Recall
+                    && let Some(text) = conv.recall()
+                {
+                    return conv.view().input(text);
+                }
                 conv.view()
             }
             None => View::default()
@@ -77,11 +83,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// One conversation: its transcript, plus a worker thread that owns the
-/// `claude` process and works through `queue`.
+/// `claude` process and works through the queued messages.
 struct Conv {
     id: String,
     state: Mutex<Transcript>,
-    queue: Sender<String>,
+    /// Wakes the worker when a message is queued.
+    wake: Sender<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +106,11 @@ struct Message {
 #[derive(Default)]
 struct Transcript {
     messages: Vec<Message>,
-    /// Messages sent but not answered yet.
-    pending: usize,
+    /// A reply is being written.
+    running: bool,
+    /// Sent while a reply was being written; they go next, oldest first,
+    /// and ↑ takes the newest back to edit.
+    queued: VecDeque<String>,
     /// What the reply is waiting on, e.g. a web search.
     activity: Option<String>,
     error: Option<String>,
@@ -108,18 +118,20 @@ struct Transcript {
 
 impl Conv {
     fn start(id: String) -> Arc<Self> {
-        let (queue, rx) = mpsc::channel::<String>();
-        let conv = Arc::new(Self { id, state: Mutex::new(Transcript::default()), queue });
+        let (wake, rx) = mpsc::channel::<()>();
+        let conv = Arc::new(Self { id, state: Mutex::new(Transcript::default()), wake });
         let worker = Arc::clone(&conv);
         std::thread::spawn(move || {
             let (mut client, stderr) = match spawn_claude() {
                 Ok(c) => c,
                 Err(e) => return worker.fail(e),
             };
-            for text in rx {
-                if let Err(e) = worker.turn(&mut client, text) {
-                    let detail = lock(&stderr).clone();
-                    return worker.fail(if detail.is_empty() { e } else { format!("{e}: {detail}") });
+            for () in rx {
+                while let Some(text) = worker.next() {
+                    if let Err(e) = worker.turn(&mut client, text) {
+                        let detail = lock(&stderr).clone();
+                        return worker.fail(if detail.is_empty() { e } else { format!("{e}: {detail}") });
+                    }
                 }
             }
         });
@@ -131,10 +143,23 @@ impl Conv {
         if s.error.is_some() {
             return; // the worker is gone
         }
-        s.messages.push(Message { role: Role::User, text: text.clone() });
-        s.pending += 1;
+        s.queued.push_back(text);
         drop(s);
-        let _ = self.queue.send(text);
+        let _ = self.wake.send(());
+    }
+
+    /// The next queued message, now part of the conversation and being answered.
+    fn next(&self) -> Option<String> {
+        let mut s = lock(&self.state);
+        let text = s.queued.pop_front()?;
+        s.messages.push(Message { role: Role::User, text: text.clone() });
+        s.running = true;
+        Some(text)
+    }
+
+    /// Take the newest queued message back, unsent.
+    fn recall(&self) -> Option<String> {
+        lock(&self.state).queued.pop_back()
     }
 
     /// One question → one answer, streamed into the last message. A turn that
@@ -213,7 +238,7 @@ impl Conv {
             }
         }
         let mut s = lock(&self.state);
-        s.pending = s.pending.saturating_sub(1);
+        s.running = false;
         s.activity = None;
         if done { Ok(()) } else { Err("claude exited".into()) }
     }
@@ -230,7 +255,8 @@ impl Conv {
 
     fn fail(&self, error: String) {
         let mut s = lock(&self.state);
-        s.pending = 0;
+        s.running = false;
+        s.queued.clear();
         s.error = Some(error);
     }
 
@@ -246,7 +272,11 @@ impl Conv {
                 Role::Assistant => Node::message(Speaker::Assistant, &m.text),
             })
             .collect();
-        let busy = s.pending > 0 && s.error.is_none();
+        let busy = (s.running || !s.queued.is_empty()) && s.error.is_none();
+        // Not running yet: the first queued message is about to start, so it shows as sent.
+        if !s.running {
+            nodes.extend(s.queued.iter().map(|t| Node::message(Speaker::User, t)));
+        }
         let waiting = s.messages.last().is_none_or(|m| m.role == Role::User || m.text.is_empty());
         if let Some(e) = &s.error {
             nodes.push(Node::styled(e, TextStyle::Error));
@@ -255,7 +285,12 @@ impl Conv {
         } else if busy && waiting {
             nodes.push(Node::spinner(Some("Thinking…")));
         }
-        let view = View::default().above(Node::column(nodes)).placeholder("Reply…").busy(busy);
+        if s.running {
+            nodes.extend(s.queued.iter().map(|t| chat::queued(t)));
+        }
+        let placeholder = if s.queued.is_empty() { "Reply…" } else { "Reply… (↑ edits the queued message)" };
+        let view = View::default().above(Node::column(nodes)).placeholder(placeholder).busy(busy);
+        let view = view.recall(!s.queued.is_empty());
         if busy { view.refresh_ms(REFRESH_MS) } else { view }
     }
 
@@ -278,7 +313,7 @@ impl Conv {
             (None, None) => String::new(),
         };
         let item = Item::new(one_line(title)).subtitle(one_line(&subtitle)).symbol(ICON).verb("Open");
-        let item = if s.pending > 0 { item.tag("Writing…") } else { item };
+        let item = if s.running { item.tag("Writing…") } else { item };
         item.enter(&self.id)
     }
 }
@@ -374,14 +409,15 @@ mod tests {
     use super::*;
 
     fn conv(id: &str, messages: &[(Role, &str)], pending: usize) -> Arc<Conv> {
-        let (queue, _rx) = mpsc::channel();
+        let (wake, _rx) = mpsc::channel();
         let transcript = Transcript {
             messages: messages.iter().map(|(role, t)| Message { role: *role, text: t.to_string() }).collect(),
-            pending,
+            running: pending > 0,
+            queued: VecDeque::new(),
             activity: None,
             error: None,
         };
-        Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), queue })
+        Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), wake })
     }
 
     #[test]
@@ -451,6 +487,31 @@ mod tests {
             v.above,
             Some(Node::column(vec![Node::message(Speaker::User, "hi"), Node::spinner(Some("Thinking…"))]))
         );
+    }
+
+    #[test]
+    fn message_sent_while_writing_queues_and_up_takes_it_back() {
+        let c = conv("x", &[(Role::User, "q"), (Role::Assistant, "")], 1);
+        c.send("first".into());
+        c.send("second".into());
+        let v = c.view();
+        assert!(v.recall);
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("Queued"), "{json}");
+        assert_eq!(c.recall().as_deref(), Some("second"));
+        assert_eq!(c.recall().as_deref(), Some("first"));
+        assert_eq!(c.recall(), None);
+        assert!(!c.view().recall);
+    }
+
+    #[test]
+    fn queued_message_joins_the_conversation_when_its_turn_comes() {
+        let c = conv("x", &[], 0);
+        c.send("hi".into());
+        assert_eq!(c.next().as_deref(), Some("hi"));
+        let s = lock(&c.state);
+        assert!(s.running && s.queued.is_empty());
+        assert_eq!(s.messages.last().map(|m| m.text.as_str()), Some("hi"));
     }
 
     #[test]

@@ -26,6 +26,23 @@ pub fn expand(from: Speaker, text: &str) -> Node {
     }
 }
 
+/// Your message waiting its turn: the bubble, marked "Queued" under it.
+pub fn queued(text: &str) -> Node {
+    Node::Column {
+        children: vec![
+            Node::message(Speaker::User, text),
+            Node::Text {
+                text: "Queued".into(),
+                style: TextStyle::Secondary,
+                align: Align::Trailing,
+                markdown: false,
+                selectable: false,
+            },
+        ],
+        gap: 4,
+    }
+}
+
 /// Your message; leading `> ` lines (a reply quoting a block) show as a quote above it.
 pub fn question(text: &str) -> Node {
     let quoted: Vec<&str> = text.lines().take_while(|l| l.starts_with('>')).collect();

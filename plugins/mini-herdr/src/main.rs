@@ -7,6 +7,7 @@
 //! herdr reports for the pane, or Claude's `~/.claude/sessions/<pid>.json`.
 //! When neither exists (older Claude Code), the chat shows the terminal.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ struct Sent {
 
 fn main() {
     let mut sent: Option<Sent> = None;
+    // Per pane: sent while Claude was busy, waiting their turn. ↑ takes the newest back.
+    let mut queues: HashMap<String, VecDeque<String>> = HashMap::new();
     barkley_plugin::run_view(|req| {
         let snapshot = match herdr(&["api", "snapshot"]) {
             Ok(v) => v,
@@ -51,15 +54,47 @@ fn main() {
                 .placeholder("Reply…");
         };
         let text = req.query.trim();
+        let queue = queues.entry(pane.to_string()).or_default();
         let mut error = None;
-        if req.event == Event::Submit && !text.is_empty() {
-            match herdr(&["agent", "prompt", pane, text]) {
-                Ok(_) => sent = Some(Sent { pane: pane.into(), text: text.into(), at: Instant::now() }),
-                Err(e) => error = Some(e),
-            }
+        let mut recalled = None;
+        let menu = chat.menu();
+        let busy = chat.status == "working"
+            || sent.as_ref().is_some_and(|s| s.pane == pane && s.at.elapsed() < BUSY_AFTER_SEND);
+        if req.event == Event::Recall {
+            recalled = queue.pop_back();
+        } else if req.event == Event::Submit && !text.is_empty() {
+            // While Claude shows a menu, what you send picks an answer.
+            error = match &menu {
+                Some(menu) => menu.answer(pane, text).err(),
+                None if busy || !queue.is_empty() => {
+                    queue.push_back(text.to_string());
+                    None
+                }
+                None => send(pane, text, &mut sent).err(),
+            };
+        } else if !busy
+            && menu.is_none()
+            && chat.status != "blocked"
+            && let Some(next) = queue.pop_front()
+        {
+            // Claude is free again: the oldest queued message goes now.
+            error = send(pane, &next, &mut sent).err();
         }
-        chat.view(&mut sent, error)
+        let view = chat.view(&mut sent, menu, queue, error);
+        match recalled {
+            Some(text) => view.input(text),
+            None => view,
+        }
     });
+}
+
+/// How long after sending Claude counts as busy, before herdr has seen it start.
+const BUSY_AFTER_SEND: Duration = Duration::from_secs(3);
+
+fn send(pane: &str, text: &str, sent: &mut Option<Sent>) -> Result<(), String> {
+    herdr(&["agent", "prompt", pane, text])?;
+    *sent = Some(Sent { pane: pane.into(), text: text.into(), at: Instant::now() });
+    Ok(())
 }
 
 /// One Claude running in a herdr pane.
@@ -172,7 +207,13 @@ impl Chat {
 
     /// The chat above the input, a spinner while Claude works, and a note
     /// when it waits for an answer only herdr can give.
-    fn view(&self, sent: &mut Option<Sent>, error: Option<String>) -> View {
+    fn view(
+        &self,
+        sent: &mut Option<Sent>,
+        menu: Option<Menu>,
+        queue: &VecDeque<String>,
+        error: Option<String>,
+    ) -> View {
         let transcript = Transcript::read(self.session.as_ref(), 2 * 1024 * 1024);
         let mut nodes: Vec<Node> = Vec::new();
         if self.session.is_some() {
@@ -200,10 +241,17 @@ impl Chat {
         if let Some(s) = pending {
             nodes.push(Node::message(Speaker::User, &s.text));
         }
-        let working = self.status == "working" || pending.is_some();
-        if let Some(e) = error {
-            nodes.push(Node::styled(e, TextStyle::Error));
+        let working = (self.status == "working" || pending.is_some()) && menu.is_none();
+        if let Some(m) = &menu {
+            if !m.prompt.is_empty() {
+                nodes.push(Node::code(&m.prompt).selectable());
+            }
+            nodes.push(Node::styled(
+                format!("Claude is asking. Pick an answer below, or type its number (1–{}).", m.options.len()),
+                TextStyle::Secondary,
+            ));
         } else if self.status == "blocked" {
+            // Blocked on something that isn't a menu we can read: show the screen.
             nodes.push(Node::styled("Claude is asking you something. Answer it in herdr:", TextStyle::Secondary));
             if let Ok(screen) = read_screen(&self.pane, "visible", 30) {
                 nodes.push(Node::code(screen.trim_end()).selectable());
@@ -211,12 +259,179 @@ impl Chat {
         } else if working {
             nodes.push(Node::spinner(Some("Working…")));
         }
-        View::default().above(Node::column(nodes)).placeholder("Reply…").busy(working).refresh_ms(if working {
-            REFRESH_WORKING_MS
-        } else {
-            REFRESH_IDLE_MS
-        })
+        nodes.extend(queue.iter().map(|t| chat::queued(t)));
+        if let Some(e) = error {
+            nodes.push(Node::styled(e, TextStyle::Error));
+        }
+        let fast = working || menu.is_some() || !queue.is_empty();
+        let view = View::default()
+            .above(Node::column(nodes))
+            .busy(working)
+            .recall(!queue.is_empty())
+            .refresh_ms(if fast { REFRESH_WORKING_MS } else { REFRESH_IDLE_MS });
+        match menu {
+            Some(m) => View { below: View::list(m.rows(&self.pane)).below, ..view }.placeholder("Answer number…"),
+            None if !queue.is_empty() => view.placeholder("Reply… (↑ edits the queued message)"),
+            None => view.placeholder("Reply…"),
+        }
     }
+
+    /// The menu Claude shows in this pane right now, if any.
+    fn menu(&self) -> Option<Menu> {
+        if self.status == "working" {
+            return None;
+        }
+        read_screen(&self.pane, "visible", 60).ok().and_then(|s| Menu::parse(&s))
+    }
+}
+
+/// A numbered choice Claude shows in its terminal: a permission request,
+/// "trust this folder?", a setting.
+#[derive(Debug, PartialEq)]
+struct Menu {
+    /// The lines above the options: the question, and what it's about.
+    prompt: String,
+    options: Vec<String>,
+    /// Which option the ❯ cursor is on.
+    cursor: usize,
+}
+
+/// Lines of question kept above the options.
+const MENU_PROMPT_LINES: usize = 14;
+
+impl Menu {
+    /// The last numbered list on `screen` with a ❯ cursor on one option and a
+    /// key hint ("esc to …", "enter to …") below it. An answer listing steps
+    /// has no cursor, and the input line has no hint, so neither counts.
+    fn parse(screen: &str) -> Option<Self> {
+        Self::parse_numbered(screen).or_else(|| Self::parse_plain(screen))
+    }
+
+    /// A menu without numbers ("❯ No, exit" / "  Yes, I trust this folder"):
+    /// the lines lined up with the ❯ line, just above a key hint.
+    fn parse_plain(screen: &str) -> Option<Self> {
+        let lines: Vec<&str> = screen.lines().collect();
+        let hint = lines.iter().rposition(|l| is_hint(l))?;
+        let cursor_line = (hint.saturating_sub(12)..hint).rev().find(|&i| lines[i].trim_start().starts_with('❯'))?;
+        let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
+        // Where the label starts on the ❯ line: past the marker and its spaces.
+        let marker = lines[cursor_line];
+        let after = marker.trim_start().trim_start_matches('❯');
+        let col = indent(marker) + 1 + indent(after);
+        let is_option = |l: &str| !l.trim().is_empty() && !is_hint(l) && indent(l) == col;
+        let mut first = cursor_line;
+        while first > 0 && is_option(lines[first - 1]) {
+            first -= 1;
+        }
+        let mut last = cursor_line;
+        while last + 1 < hint && is_option(lines[last + 1]) {
+            last += 1;
+        }
+        if last == first {
+            return None;
+        }
+        let options: Vec<String> = (first..=last)
+            .map(|i| if i == cursor_line { after.trim() } else { lines[i].trim() })
+            .map(|l| l.trim_end_matches('✔').trim().to_string())
+            .collect();
+        let above: Vec<&str> =
+            lines[..first].iter().rev().map(|l| l.trim()).take_while(|l| !is_rule(l)).take(MENU_PROMPT_LINES).collect();
+        let prompt = above.into_iter().rev().collect::<Vec<_>>().join("\n").trim().to_string();
+        Some(Menu { prompt, options, cursor: cursor_line - first })
+    }
+
+    fn parse_numbered(screen: &str) -> Option<Self> {
+        let lines: Vec<&str> = screen.lines().map(|l| l.trim().trim_matches('│').trim()).collect();
+        let mut found = None;
+        let mut i = 0;
+        while i < lines.len() {
+            let Some((1, _, _)) = option_line(lines[i]) else {
+                i += 1;
+                continue;
+            };
+            let start = i;
+            let (mut options, mut cursor) = (Vec::new(), None);
+            while i < lines.len() {
+                match option_line(lines[i]) {
+                    Some((n, selected, label)) if n == options.len() + 1 => {
+                        if selected {
+                            cursor = Some(options.len());
+                        }
+                        options.push(label.to_string());
+                    }
+                    // A long label wraps onto the next line.
+                    None if !options.is_empty() && !lines[i].is_empty() && !is_hint(lines[i]) => {
+                        let last = options.last_mut().expect("checked non-empty");
+                        last.push(' ');
+                        last.push_str(lines[i]);
+                    }
+                    _ => break,
+                }
+                i += 1;
+            }
+            let hinted = lines[i..].iter().take(4).any(|l| is_hint(l));
+            if let (Some(cursor), true, true) = (cursor, options.len() >= 2, hinted) {
+                let above: Vec<&str> = lines[..start].iter().rev().take_while(|l| !is_rule(l)).copied().collect();
+                let above: Vec<&str> = above.into_iter().take(MENU_PROMPT_LINES).rev().collect();
+                let prompt = above.join("\n").trim().to_string();
+                found = Some(Menu { prompt, options, cursor });
+            }
+        }
+        found
+    }
+
+    /// One row per option; picking it sends its number back as a submit.
+    fn rows(&self, pane: &str) -> Vec<Item> {
+        self.options
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let n = i + 1;
+                let item =
+                    Item::new(label).symbol(format!("{n}.circle")).verb("Answer").enter_and_submit(pane, n.to_string());
+                if i == self.cursor { item.tag("Current") } else { item }
+            })
+            .collect()
+    }
+
+    /// Pick option `text` (its number): arrow keys from the cursor, then Enter,
+    /// so it doesn't matter how the menu treats typed digits.
+    fn answer(&self, pane: &str, text: &str) -> Result<(), String> {
+        let n = self.options.len();
+        let pick = text.trim().parse::<usize>().ok().filter(|k| (1..=n).contains(k));
+        let Some(pick) = pick else {
+            return Err(format!("Claude is waiting for an answer: type 1–{n}, or pick one below."));
+        };
+        let mut args = vec!["pane", "send-keys", pane];
+        let target = pick - 1;
+        let (key, steps) =
+            if target >= self.cursor { ("down", target - self.cursor) } else { ("up", self.cursor - target) };
+        args.extend(std::iter::repeat_n(key, steps));
+        args.push("enter");
+        herdr(&args).map(|_| ())
+    }
+}
+
+/// `❯ 2. Yes, and don't ask again` → (2, true, "Yes, and don't ask again").
+fn option_line(line: &str) -> Option<(usize, bool, &str)> {
+    let (selected, rest) = match line.strip_prefix('❯') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, line),
+    };
+    let (num, label) = rest.split_once(". ")?;
+    let n = num.parse().ok().filter(|_| num.len() <= 2)?;
+    let label = label.trim().trim_end_matches('✔').trim();
+    (!label.is_empty()).then_some((n, selected, label))
+}
+
+fn is_hint(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("esc to") || l.contains("enter to")
+}
+
+/// A horizontal rule Claude draws above a dialog.
+fn is_rule(line: &str) -> bool {
+    line.chars().count() > 3 && line.chars().all(|c| matches!(c, '─' | '╌' | '━' | '-' | '…'))
 }
 
 /// What a session file says: its messages (oldest first) and title.
@@ -463,6 +678,81 @@ mod tests {
         );
         assert_eq!(t.title.as_deref(), Some("Fix the build"));
         assert_eq!(t.last_reply(), "Looking.");
+    }
+
+    const PERMISSION: &str = "\
+ ⏺ Bash(rm -rf build)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Bash command
+   rm -rf build
+   Remove the build folder
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for rm commands in
+      /Users/me/www/app
+   3. No, and tell Claude what to do differently (esc)
+
+ Esc to cancel · Tab to amend
+";
+
+    #[test]
+    fn permission_menu_is_parsed_with_its_question() {
+        let m = Menu::parse(PERMISSION).expect("a menu");
+        assert_eq!(
+            m.options,
+            [
+                "Yes",
+                "Yes, and don't ask again for rm commands in /Users/me/www/app",
+                "No, and tell Claude what to do differently (esc)"
+            ]
+        );
+        assert_eq!(m.cursor, 0);
+        assert_eq!(m.prompt, "Bash command\nrm -rf build\nRemove the build folder\nDo you want to proceed?");
+    }
+
+    #[test]
+    fn cursor_can_sit_on_any_option() {
+        let screen =
+            " Trust this folder?\n ❯ 1. No, exit\n   2. Yes, I trust this folder ✔\n enter to confirm · esc to cancel";
+        let m = Menu::parse(screen).unwrap();
+        assert_eq!(m.options, ["No, exit", "Yes, I trust this folder"]);
+        assert_eq!(m.cursor, 0);
+        let screen = screen.replace("❯ 1.", "  1.").replace("   2. Yes", " ❯ 2. Yes");
+        assert_eq!(Menu::parse(&screen).unwrap().cursor, 1);
+    }
+
+    #[test]
+    fn unnumbered_menu_is_parsed_from_its_alignment() {
+        let screen = "❯ claude\n─────────────\n Trust this folder?\n /Users/me\n Files here can run code.\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel";
+        let m = Menu::parse(screen).expect("a menu");
+        assert_eq!(m.options, ["No, exit", "Yes, I trust this folder"]);
+        assert_eq!(m.cursor, 0);
+        assert_eq!(m.prompt, "Trust this folder?\n/Users/me\nFiles here can run code.");
+    }
+
+    #[test]
+    fn numbered_answer_or_typed_input_is_not_a_menu() {
+        // A reply listing steps: no cursor, no key hint.
+        assert_eq!(Menu::parse("⏺ Do this:\n  1. Build\n  2. Test\n\n❯ \n? for shortcuts"), None);
+        // Your input line starting with a number: one option, no hint.
+        assert_eq!(Menu::parse("❯ 1. fix the thing"), None);
+    }
+
+    #[test]
+    fn options_become_rows_that_answer_by_number() {
+        let m = Menu::parse(PERMISSION).unwrap();
+        let rows = m.rows("w1:p1");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].tag.as_deref(), Some("Current"));
+        assert!(matches!(&rows[2].action,
+            Some(barkley_plugin::Action::Enter { scope, submit: Some(n) }) if scope == "w1:p1" && n == "3"));
+    }
+
+    #[test]
+    fn non_numeric_answer_is_refused_without_sending() {
+        let m = Menu::parse(PERMISSION).unwrap();
+        assert!(m.answer("w9:p9", "yes please").unwrap_err().contains("1–3"));
+        assert!(m.answer("w9:p9", "4").is_err());
     }
 
     #[test]
