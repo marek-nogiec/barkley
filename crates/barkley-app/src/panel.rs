@@ -9,14 +9,14 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSBox, NSBoxType,
-    NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreen, NSScrollView, NSTableCellView,
-    NSTableColumn, NSTableRowView, NSTableView, NSTableViewStyle, NSTextAlignment, NSTextField, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAnimatablePropertyContainer, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox,
+    NSBoxType, NSButton, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont,
+    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSGlassEffectViewStyle, NSImage,
+    NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreen, NSScrollView,
+    NSTableCellView, NSTableColumn, NSTableRowView, NSTableView, NSTableViewStyle, NSTextAlignment, NSTextField,
+    NSView, NSViewBoundsDidChangeNotification, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CALayer;
 
 use barkley_core::{Action, Icon, Item, Node, View};
@@ -282,7 +282,14 @@ pub struct PanelUi {
     busy: Retained<objc2_app_kit::NSProgressIndicator>,
     /// Window height (the screen's visible height).
     win_h: Cell<f64>,
+    /// Over the bottom of `above` once you've scrolled up: jumps back down.
+    to_bottom: Retained<NSButton>,
 }
+
+/// Scrolled further than this from the end of `above`: stop following new
+/// content and offer the back-to-bottom button.
+const FOLLOW_SLACK: f64 = 40.0;
+const TO_BOTTOM: f64 = 30.0;
 
 impl PanelUi {
     pub fn build(mtm: MainThreadMarker, controller: &Controller) -> Self {
@@ -433,6 +440,30 @@ impl PanelUi {
         let quote = Region::with_padding(mtm, 10.0);
         content.addSubview(&quote.scroll);
 
+        let to_bottom = unsafe {
+            NSButton::buttonWithImage_target_action(
+                &symbol("arrow.down", 13.0, NSFontWeightSemibold).expect("SF Symbol arrow.down"),
+                Some(controller),
+                Some(sel!(scrollToBottom:)),
+                mtm,
+            )
+        };
+        to_bottom.setBezelStyle(NSBezelStyle::Glass);
+        to_bottom.setBordered(true);
+        to_bottom.setHidden(true);
+        content.addSubview(&to_bottom);
+        // Scrolling `above` (wheel, trackpad, selection) updates the button.
+        let clip = above.scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                controller,
+                sel!(aboveScrolled:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&clip),
+            );
+        }
+
         let ui = Self {
             panel,
             field,
@@ -451,6 +482,7 @@ impl PanelUi {
             pill_label,
             busy,
             win_h: Cell::new(WINDOW_H_FALLBACK),
+            to_bottom,
         };
         ui.apply(EMPTY, false);
         ui
@@ -460,6 +492,8 @@ impl PanelUi {
     /// table with the view's selectable rows.
     pub fn show_view(&self, mtm: MainThreadMarker, view: &View, animate: bool) {
         let max = (self.win_h.get() * REGION_MAX_SHARE).round();
+        // Follow new content only if you were already at the end of it.
+        let follow = self.layout.get().above <= 0.0 || self.above.distance_from_bottom() <= FOLLOW_SLACK;
         let above = match &view.above {
             Some(node) => self.above.show(mtm, node).min(max),
             None => {
@@ -475,11 +509,29 @@ impl PanelUi {
             Some(node) => Below::Height(self.below.show(mtm, node).min(max)),
         };
         self.apply(Layout { above, below, ..self.layout.get() }, animate);
-        // Follow the newest content, unless a block is selected.
-        if self.above.selected().is_none() {
+        // Follow the newest content, unless a block is selected or you scrolled up.
+        if follow && self.above.selected().is_none() {
             self.above.scroll_to_bottom();
         }
+        self.update_to_bottom();
         unsafe { if view.busy { self.busy.startAnimation(None) } else { self.busy.stopAnimation(None) } }
+    }
+
+    /// Show the back-to-bottom button when `above` is scrolled up from its end.
+    pub fn update_to_bottom(&self) {
+        let h = self.layout.get().above;
+        let away = h > 0.0 && self.above.distance_from_bottom() > FOLLOW_SLACK;
+        if away {
+            let size = NSSize::new(TO_BOTTOM, TO_BOTTOM);
+            self.to_bottom.setFrame(NSRect::new(NSPoint::new((WIDTH - TO_BOTTOM) / 2.0, h - TO_BOTTOM - 10.0), size));
+        }
+        self.to_bottom.setHidden(!away);
+    }
+
+    /// Jump `above` to its newest content.
+    pub fn scroll_above_to_bottom(&self) {
+        self.above.scroll_to_bottom();
+        self.update_to_bottom();
     }
 
     /// Show `label` as a pill left of the field (input pinned to a plugin), or hide it.

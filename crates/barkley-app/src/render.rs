@@ -123,7 +123,10 @@ impl Region {
         let doc = Flipped::new(mtm, NSSize::new(WIDTH, height));
         built.view.setFrameOrigin(NSPoint::new(PAD_X, self.pad_y));
         doc.addSubview(&built.view);
+        // A new document view starts at the top: keep where you'd scrolled to.
+        let offset = self.scroll.contentView().bounds().origin;
         self.scroll.setDocumentView(Some(&doc));
+        doc.scrollPoint(offset);
         // Keep the selection across re-renders (e.g. while a reply streams in).
         let keep = self.selected.take().filter(|&i| i < self.block_count());
         self.select(keep);
@@ -131,6 +134,10 @@ impl Region {
     }
 
     pub fn clear(&self) {
+        if self.shown.borrow().is_some() {
+            // Drop the old content, so the next one doesn't inherit its scroll position.
+            self.scroll.setDocumentView(Some(&Flipped::new(MainThreadMarker::from(&*self.scroll), NSSize::ZERO)));
+        }
         *self.shown.borrow_mut() = None;
         self.blocks.borrow_mut().clear();
         self.selected.set(None);
@@ -160,6 +167,13 @@ impl Region {
 
     pub fn block_text(&self, i: usize) -> Option<String> {
         self.blocks.borrow().get(i).map(|b| b.text.clone())
+    }
+
+    /// How far the visible part ends above the content's end (0: at the bottom).
+    pub fn distance_from_bottom(&self) -> f64 {
+        let Some(doc) = self.scroll.documentView() else { return 0.0 };
+        let clip = self.scroll.contentView().bounds();
+        doc.frame().size.height - (clip.origin.y + clip.size.height)
     }
 
     /// Show the end of the content (the newest part of a growing transcript).

@@ -161,6 +161,18 @@ define_class!(
     }
 
     impl Controller {
+        #[unsafe(method(scrollToBottom:))]
+        fn scroll_to_bottom_clicked(&self, _sender: Option<&AnyObject>) {
+            self.ui().scroll_above_to_bottom();
+        }
+
+        #[unsafe(method(aboveScrolled:))]
+        fn above_scrolled(&self, _n: &NSNotification) {
+            if let Some(ui) = self.ivars().ui.get() {
+                ui.update_to_bottom();
+            }
+        }
+
         #[unsafe(method(rowClicked:))]
         fn row_clicked(&self, _sender: Option<&AnyObject>) {
             let row = self.ui().table.clickedRow();

@@ -588,6 +588,14 @@ impl Transcript {
             }
             match e["type"].as_str() {
                 Some("ai-title") => t.title = e["aiTitle"].as_str().map(str::to_string),
+                // A message typed while Claude was working: delivered mid-turn as an attachment.
+                Some("attachment") if e["attachment"]["type"] == "queued_command" => {
+                    let text = e["attachment"]["prompt"].as_str().unwrap_or_default().to_string();
+                    if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
+                        t.messages.push((Speaker::User, text.clone()));
+                        t.entries.push(Entry::Said(Speaker::User, text));
+                    }
+                }
                 Some("user") => {
                     t.fill_results(&e["message"]["content"]);
                     let text = text_of(&e["message"]["content"]);
@@ -895,6 +903,9 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
         let t = Transcript::parse(&jsonl);
+        let mid = r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"also this"}}"#;
+        let t2 = Transcript::parse(&format!("{jsonl}\n{mid}"));
+        assert_eq!(t2.entries.last(), Some(&Entry::Said(Speaker::User, "also this".into())));
         assert_eq!(t.entries.len(), 4, "{:?}", t.entries);
         assert!(
             matches!(&t.entries[2], Entry::Tool { name, result: Some((out, false)), .. } if name == "Bash" && out == "ok")
