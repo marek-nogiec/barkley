@@ -276,6 +276,7 @@ impl Controller {
         self.ivars().scope.borrow_mut().take();
         self.ivars().pin.borrow_mut().take();
         if let Some(ui) = self.ivars().ui.get() {
+            ui.set_chat_input(false);
             ui.set_pill(None);
             self.query_changed();
         }
@@ -441,6 +442,7 @@ impl Controller {
             self.set_pin(Some(Pin { keyword: p.keyword().unwrap_or("").to_string(), label: p.name().to_string() }));
         }
         *self.ivars().scope.borrow_mut() = Some(Scope { plugin: plugin.clone(), id: scope.clone() });
+        self.ui().set_chat_input(true);
         let (event, text) = match submit {
             Some(text) => (Event::Submit, text),
             None => (Event::Query, String::new()),
@@ -516,6 +518,7 @@ impl Controller {
         if self.ivars().scope.borrow_mut().take().is_none() {
             return;
         }
+        self.ui().set_chat_input(false);
         self.set_quote(None);
         if !self.ivars().files.borrow().is_empty() {
             self.ivars().files.borrow_mut().clear();

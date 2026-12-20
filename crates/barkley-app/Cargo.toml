@@ -42,6 +42,6 @@ features = [
     "NSTextField", "NSText", "NSTextView", "NSTableView", "NSTableColumn", "NSTableRowView", "NSTableCellView",
     "NSScrollView", "NSClipView", "NSEvent", "NSScreen", "NSColor", "NSFont", "NSFontDescriptor", "NSImage", "NSImageView",
     "NSImageCell", "NSGlassEffectView", "NSAnimation", "NSAnimationContext", "NSWorkspace", "NSAccessibility",
-    "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSTrackingArea", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSMenu", "NSMenuItem",
+    "NSPasteboard", "NSStringDrawing", "NSTextStorage", "NSPasteboardItem", "NSDragging", "NSTrackingArea", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSButtonCell", "NSMenu", "NSMenuItem",
     "NSGraphics", "NSParagraphStyle", "NSUserInterfaceLayout", "NSBezierPath", "NSBox", "NSProgressIndicator", "NSAttributedString", "NSBitmapImageRep", "NSImageRep", "NSTableHeaderView", "NSUserInterfaceItemIdentification",
 ]

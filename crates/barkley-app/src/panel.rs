@@ -6,18 +6,22 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSBox, NSBoxType, NSButton, NSColor,
-    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFocusRingType, NSFont, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView,
-    NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
-    NSPasteboardTypeFileURL, NSScreen, NSScrollView, NSTableCellView, NSTableColumn, NSTableRowView, NSTableView,
-    NSTableViewStyle, NSTextAlignment, NSTextField, NSView, NSViewBoundsDidChangeNotification,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAnimatablePropertyContainer, NSAttributedStringNSExtendedStringDrawing, NSBackingStoreType, NSBezelStyle,
+    NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
+    NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPasteboardTypeFileURL, NSScreen, NSScrollView,
+    NSStringDrawingOptions, NSTableCellView, NSTableColumn, NSTableRowView, NSTableView, NSTableViewStyle,
+    NSTextAlignment, NSTextField, NSTextView, NSView, NSViewBoundsDidChangeNotification, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 use objc2_quartz_core::CALayer;
 
 use barkley_core::{Action, Icon, Item, Node, Status, View};
@@ -54,6 +58,10 @@ const FIELD_TEXT_MAX: f64 = 190.0;
 /// The plugin pill left of the query.
 const PILL_H: f64 = 30.0;
 const PILL_PAD: f64 = 12.0;
+/// The input's text: big for search, smaller with roomy lines in a chat.
+const SEARCH_FONT: f64 = 26.0;
+const CHAT_FONT: f64 = 18.0;
+const CHAT_LINE_HEIGHT: f64 = 1.3;
 /// The expanded input's header strip, and the icon and pill in it.
 const STRIP_H: f64 = 32.0;
 const ICON_SMALL: f64 = 15.0;
@@ -326,6 +334,8 @@ pub struct PanelUi {
     tray: Retained<FlippedView>,
     tray_bg: Retained<NSBox>,
     chips: RefCell<Vec<Retained<attach::Chip>>>,
+    /// In a chat the input is smaller text with roomier lines (search stays big).
+    chat_input: Cell<bool>,
     /// Window height (the screen's visible height).
     win_h: Cell<f64>,
     /// Over the bottom of `above` once you've scrolled up: jumps back down.
@@ -410,7 +420,7 @@ impl PanelUi {
         field.setBordered(false);
         field.setDrawsBackground(false);
         field.setFocusRingType(NSFocusRingType::None);
-        field.setFont(Some(&NSFont::systemFontOfSize(26.0)));
+        field.setFont(Some(&NSFont::systemFontOfSize(SEARCH_FONT)));
         field.setPlaceholderString(Some(&NSString::from_str("Woof?")));
         // Multi-line: Shift/⌥-Enter adds a line, and the bar grows with it.
         field.setUsesSingleLineMode(false);
@@ -550,6 +560,7 @@ impl PanelUi {
             tray,
             tray_bg,
             chips: RefCell::new(Vec::new()),
+            chat_input: Cell::new(false),
             win_h: Cell::new(WINDOW_H_FALLBACK),
             to_bottom,
         };
@@ -626,8 +637,66 @@ impl PanelUi {
         self.fit_field(false);
     }
 
+    /// Chat input (smaller, roomier text) or search input (big).
+    pub fn set_chat_input(&self, on: bool) {
+        if self.chat_input.replace(on) == on {
+            return;
+        }
+        let size = if on { CHAT_FONT } else { SEARCH_FONT };
+        self.field.setFont(Some(&NSFont::systemFontOfSize(size)));
+        self.fit_field(false);
+    }
+
+    fn input_paragraph(&self) -> Retained<NSMutableParagraphStyle> {
+        let para = NSMutableParagraphStyle::new();
+        para.setLineHeightMultiple(if self.chat_input.get() { CHAT_LINE_HEIGHT } else { 1.0 });
+        para
+    }
+
+    /// `text` as the input lays it out: its font, and in a chat its line height.
+    fn input_text(&self, text: &str) -> Retained<NSAttributedString> {
+        let font = self.field.font().unwrap_or_else(|| NSFont::systemFontOfSize(SEARCH_FONT));
+        let para = self.input_paragraph();
+        let keys = unsafe { [NSFontAttributeName, NSParagraphStyleAttributeName] };
+        let values: [&AnyObject; 2] = [&font, &para];
+        let attrs = NSDictionary::from_slices(&keys, &values);
+        unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(text),
+                Some(&attrs),
+            )
+        }
+    }
+
+    /// One line of input text, tall.
+    fn line_height(&self) -> f64 {
+        if !self.chat_input.get() {
+            return FIELD_TEXT_H;
+        }
+        let size = NSSize::new(1.0e4, 1.0e6);
+        let r = self.input_text("Xg").boundingRectWithSize_options_context(
+            size,
+            NSStringDrawingOptions::UsesLineFragmentOrigin | NSStringDrawingOptions::UsesFontLeading,
+            None,
+        );
+        r.size.height.ceil() + 4.0
+    }
+
     /// The field's text height at `width`, from one line up to ~6.
     fn text_height(&self, width: f64) -> f64 {
+        let line = self.line_height();
+        if self.chat_input.get() {
+            let text = self.field.stringValue().to_string();
+            let measured = if text.is_empty() { "X".to_string() } else { format!("{text}X") };
+            // Wrapping width: the cell's text inset is about 2 pt a side.
+            let r = self.input_text(&measured).boundingRectWithSize_options_context(
+                NSSize::new(width - 4.0, 1.0e6),
+                NSStringDrawingOptions::UsesLineFragmentOrigin | NSStringDrawingOptions::UsesFontLeading,
+                None,
+            );
+            return (r.size.height.ceil() + 4.0).clamp(line, FIELD_TEXT_MAX);
+        }
         let mut h = self.field.cell().map_or(FIELD_TEXT_H, |c| {
             c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(width, 1.0e6))).height.ceil()
         });
@@ -653,7 +722,8 @@ impl PanelUi {
         self.pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
         let pill_w = pill_text_w() + 2.0 * PILL_PAD;
         let row_x = if pinned { FIELD_X + pill_w + 10.0 } else { FIELD_X };
-        let one_line = self.text_height(WIDTH - row_x - right) <= FIELD_TEXT_H;
+        let line = self.line_height();
+        let one_line = self.text_height(WIDTH - row_x - right) <= line;
         let expanded = !one_line || !self.chips.borrow().is_empty();
         self.strip.setHidden(!expanded);
 
@@ -712,8 +782,8 @@ impl PanelUi {
             ));
             self.tray.setHidden(true);
             let field = NSRect::new(
-                NSPoint::new(row_x, (FIELD_H - FIELD_TEXT_H) / 2.0),
-                NSSize::new(WIDTH - row_x - right, FIELD_TEXT_H),
+                NSPoint::new(row_x, ((FIELD_H - line) / 2.0).round()),
+                NSSize::new(WIDTH - row_x - right, line),
             );
             (FIELD_H, field)
         };
@@ -736,6 +806,21 @@ impl PanelUi {
             editor.scrollRangeToVisible(editor.selectedRange());
             // The field editor takes dropped files as text; the panel wants them.
             editor.unregisterDraggedTypes();
+            // Line height: on what's typed and what will be.
+            if let Ok(tv) = editor.downcast::<NSTextView>() {
+                let para = self.input_paragraph();
+                tv.setDefaultParagraphStyle(Some(&para));
+                if let Some(storage) = unsafe { tv.textStorage() } {
+                    let range = NSRange::new(0, storage.length());
+                    unsafe { storage.addAttribute_value_range(NSParagraphStyleAttributeName, &para, range) };
+                }
+                let font = self.field.font().unwrap_or_else(|| NSFont::systemFontOfSize(SEARCH_FONT));
+                let keys =
+                    unsafe { [NSFontAttributeName, NSParagraphStyleAttributeName, NSForegroundColorAttributeName] };
+                let color = NSColor::labelColor();
+                let values: [&AnyObject; 3] = [&font, &para, &color];
+                unsafe { tv.setTypingAttributes(&NSDictionary::from_slices(&keys, &values)) };
+            }
         }
     }
 
