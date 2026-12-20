@@ -11,11 +11,12 @@ use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send}
 use objc2_app_kit::{
     NSBezierPath, NSBox, NSBoxType, NSColor, NSControlSize, NSFont, NSFontAttributeName,
     NSFontDescriptorSymbolicTraits, NSFontDescriptorSystemDesignSerif, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSTextField, NSView,
+    NSForegroundColorAttributeName, NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTextField, NSUnderlineStyleAttributeName, NSView,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSPoint, NSRange, NSRect, NSSize,
+    NSString, NSURL,
 };
 
 use crate::panel::{self, Accessory, WIDTH};
@@ -399,8 +400,10 @@ fn serif(size: f64) -> Retained<NSFont> {
     desc.and_then(|d| NSFont::fontWithDescriptor_size(&d, size)).unwrap_or(sf)
 }
 
-/// Inline markup → attributed string in `body`'s family and size, `color`,
-/// lines `line_height` apart. `plain` text is taken as is, without markup.
+/// Markdown → attributed string in `body`'s family and size, `color`, lines
+/// `line_height` apart: inline `**bold**`, `*italic*`, `` `code` ``, links
+/// (`[label](url)` and bare URLs), and per line lists, headings, quotes and
+/// rules. `plain` text is taken as is, without markup.
 fn styled(
     text: &str,
     body: &NSFont,
@@ -410,39 +413,141 @@ fn styled(
 ) -> Retained<NSMutableAttributedString> {
     let out = NSMutableAttributedString::new();
     let size = body.pointSize();
-    let para = NSMutableParagraphStyle::new();
-    para.setLineHeightMultiple(line_height);
-    let pieces = match plain {
-        Some(p) => vec![Span { text: p.to_string(), ..Span::default() }],
-        None => spans(text),
+    let lines: Vec<Line> = match plain {
+        Some(p) => vec![Line { kind: LineKind::Plain, depth: 0, text: p.to_string() }],
+        None => text.split('\n').map(parse_line).collect(),
     };
-    for span in pieces {
-        let font = if span.code {
-            NSFont::monospacedSystemFontOfSize_weight(size - 1.0, unsafe { NSFontWeightRegular })
+    let secondary = NSColor::secondaryLabelColor();
+    for (n, line) in lines.iter().enumerate() {
+        let para = NSMutableParagraphStyle::new();
+        para.setLineHeightMultiple(line_height);
+        let indent = LIST_INDENT * line.depth as f64;
+        let (prefix, line_color, heading) = match &line.kind {
+            LineKind::Bullet => ("•\t".to_string(), color, 0),
+            LineKind::Number(num) => (format!("{num}.\t"), color, 0),
+            LineKind::Heading(level) => (String::new(), color, *level),
+            LineKind::Quote => ("▎ ".to_string(), &*secondary, 0),
+            LineKind::Rule => ("――――――――".to_string(), &*secondary, 0),
+            LineKind::Plain => (String::new(), color, 0),
+        };
+        if matches!(line.kind, LineKind::Bullet | LineKind::Number(_)) {
+            // A hanging indent: wrapped lines start under the text, not the marker.
+            para.setFirstLineHeadIndent(indent);
+            para.setHeadIndent(indent + LIST_INDENT);
+            para.setTabStops(Some(&NSArray::new()));
+            para.setDefaultTabInterval(indent + LIST_INDENT);
+        }
+        if heading > 0 && n > 0 {
+            para.setParagraphSpacingBefore(4.0);
+        }
+        let line_size = match heading {
+            1 => size + 3.0,
+            2 => size + 1.5,
+            _ => size,
+        };
+        let mut pieces = vec![Span { text: prefix, ..Span::default() }];
+        pieces.extend(if plain.is_some() {
+            vec![Span { text: line.text.clone(), ..Span::default() }]
         } else {
-            let mut traits = NSFontDescriptorSymbolicTraits::empty();
-            if span.bold {
-                traits |= NSFontDescriptorSymbolicTraits::TraitBold;
+            spans(&line.text)
+        });
+        if n + 1 < lines.len() {
+            pieces.push(Span { text: "\n".into(), ..Span::default() });
+        }
+        for span in pieces.into_iter().filter(|s| !s.text.is_empty()) {
+            let font = if span.code {
+                NSFont::monospacedSystemFontOfSize_weight(line_size - 1.0, unsafe { NSFontWeightRegular })
+            } else {
+                let mut traits = NSFontDescriptorSymbolicTraits::empty();
+                if span.bold || heading > 0 {
+                    traits |= NSFontDescriptorSymbolicTraits::TraitBold;
+                }
+                if span.italic || line.kind == LineKind::Quote {
+                    traits |= NSFontDescriptorSymbolicTraits::TraitItalic;
+                }
+                let desc = body.fontDescriptor().fontDescriptorWithSymbolicTraits(traits);
+                NSFont::fontWithDescriptor_size(&desc, line_size).unwrap_or_else(|| objc2::Message::retain(body))
+            };
+            let link_color = NSColor::linkColor();
+            let piece = NSMutableAttributedString::new();
+            let base = {
+                let keys =
+                    unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
+                let fg: &NSColor = if span.link.is_some() { &link_color } else { line_color };
+                let values: [&AnyObject; 3] = [&font, fg, &para];
+                NSDictionary::from_slices(&keys, &values)
+            };
+            let attributed = unsafe {
+                NSAttributedString::initWithString_attributes(
+                    NSAttributedString::alloc(),
+                    &NSString::from_str(&span.text),
+                    Some(&base),
+                )
+            };
+            piece.appendAttributedString(&attributed);
+            if let Some(url) = span.link.as_deref().and_then(|u| NSURL::URLWithString(&NSString::from_str(u))) {
+                let range = NSRange::new(0, piece.length());
+                unsafe {
+                    piece.addAttribute_value_range(NSLinkAttributeName, &url, range);
+                    piece.addAttribute_value_range(NSUnderlineStyleAttributeName, &NSNumber::new_isize(1), range);
+                }
             }
-            if span.italic {
-                traits |= NSFontDescriptorSymbolicTraits::TraitItalic;
-            }
-            let desc = body.fontDescriptor().fontDescriptorWithSymbolicTraits(traits);
-            NSFont::fontWithDescriptor_size(&desc, size).unwrap_or_else(|| objc2::Message::retain(body))
-        };
-        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
-        let values: [&AnyObject; 3] = [&font, color, &para];
-        let attrs = NSDictionary::from_slices(&keys, &values);
-        let piece = unsafe {
-            NSAttributedString::initWithString_attributes(
-                NSAttributedString::alloc(),
-                &NSString::from_str(&span.text),
-                Some(&attrs),
-            )
-        };
-        out.appendAttributedString(&piece);
+            out.appendAttributedString(&piece);
+        }
     }
     out
+}
+
+/// How far a list item's text sits from its marker, and each nesting level.
+const LIST_INDENT: f64 = 18.0;
+
+#[derive(Debug, Clone, PartialEq)]
+enum LineKind {
+    Plain,
+    Bullet,
+    Number(u32),
+    /// `#` count, 1–6.
+    Heading(usize),
+    Quote,
+    Rule,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    kind: LineKind,
+    /// List nesting (two leading spaces a level).
+    depth: usize,
+    text: String,
+}
+
+/// What one line of Markdown is, and its text without the marker.
+fn parse_line(raw: &str) -> Line {
+    let trimmed = raw.trim_start();
+    let depth = (raw.len() - trimmed.len()) / 2;
+    let line = |kind, text: &str| Line { kind, depth, text: text.to_string() };
+    if ["---", "***", "___"].contains(&trimmed.trim_end()) {
+        return line(LineKind::Rule, "");
+    }
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(bullet) {
+            return line(LineKind::Bullet, rest);
+        }
+    }
+    if let Some((num, rest)) = trimmed.split_once(". ")
+        && !num.is_empty()
+        && num.len() <= 3
+        && let Ok(n) = num.parse()
+    {
+        return line(LineKind::Number(n), rest);
+    }
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+        return Line { kind: LineKind::Heading(hashes), depth: 0, text: trimmed[hashes..].trim().to_string() };
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return line(LineKind::Quote, rest.trim_start());
+    }
+    Line { kind: LineKind::Plain, depth: 0, text: raw.to_string() }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -451,6 +556,8 @@ struct Span {
     bold: bool,
     italic: bool,
     code: bool,
+    /// Where the text links to.
+    link: Option<String>,
 }
 
 /// `**bold**`, `*italic*` and `` `code` ``; a marker with no closing pair is
@@ -460,6 +567,17 @@ fn spans(text: &str) -> Vec<Span> {
     let mut cur = Span::default();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
+        // Links: `[label](url)`, or a bare URL.
+        if !cur.code
+            && let Some((label, url, len)) = link_at(rest, cur.text.chars().last())
+        {
+            if !cur.text.is_empty() {
+                out.push(std::mem::take(&mut cur.text).into_span(&cur));
+            }
+            out.push(Span { text: label, link: Some(url), ..cur.clone() });
+            rest = &rest[len..];
+            continue;
+        }
         let marker = if cur.code {
             (c == '`').then_some("`")
         } else if rest.starts_with("**") {
@@ -499,6 +617,28 @@ fn spans(text: &str) -> Vec<Span> {
     out
 }
 
+/// A link starting at `rest`: its label, URL and length in bytes. A bare URL
+/// needs a word boundary before it (`prev`) and ends before trailing punctuation.
+fn link_at(rest: &str, prev: Option<char>) -> Option<(String, String, usize)> {
+    if let Some(after) = rest.strip_prefix('[') {
+        let close = after.find("](")?;
+        let label = &after[..close];
+        let url_start = &after[close + 2..];
+        let end = url_start.find(')')?;
+        let url = &url_start[..end];
+        if label.contains('\n') || url.contains(char::is_whitespace) || url.is_empty() {
+            return None;
+        }
+        return Some((label.replace("**", "").replace('`', ""), url.to_string(), 1 + close + 2 + end + 1));
+    }
+    if prev.is_some_and(|p| p.is_alphanumeric()) || !(rest.starts_with("https://") || rest.starts_with("http://")) {
+        return None;
+    }
+    let end = rest.find(|c: char| c.is_whitespace() || c == '<' || c == '>').unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
+    Some((url.to_string(), url.to_string(), url.len()))
+}
+
 trait IntoSpan {
     fn into_span(self, style: &Span) -> Span;
 }
@@ -514,7 +654,7 @@ mod tests {
     use super::*;
 
     fn s(text: &str, bold: bool, italic: bool, code: bool) -> Span {
-        Span { text: text.into(), bold, italic, code }
+        Span { text: text.into(), bold, italic, code, link: None }
     }
 
     #[test]
@@ -530,6 +670,35 @@ mod tests {
                 s("d*e", false, false, true),
             ]
         );
+    }
+
+    #[test]
+    fn parses_links() {
+        let link = |t: &str, u: &str| Span { text: t.into(), link: Some(u.into()), ..Span::default() };
+        assert_eq!(
+            spans("see [Docs](https://a.b/c) or https://x.y/z."),
+            [
+                s("see ", false, false, false),
+                link("Docs", "https://a.b/c"),
+                s(" or ", false, false, false),
+                link("https://x.y/z", "https://x.y/z"),
+                s(".", false, false, false),
+            ]
+        );
+        assert_eq!(spans("[not a link] (x)"), [s("[not a link] (x)", false, false, false)]);
+    }
+
+    #[test]
+    fn parses_line_kinds() {
+        assert_eq!(parse_line("- item").kind, LineKind::Bullet);
+        assert_eq!(parse_line("  * nested").depth, 1);
+        assert_eq!(parse_line("12. twelfth").kind, LineKind::Number(12));
+        assert_eq!(parse_line("## Head").kind, LineKind::Heading(2));
+        assert_eq!(parse_line("## Head").text, "Head");
+        assert_eq!(parse_line("> quoted").kind, LineKind::Quote);
+        assert_eq!(parse_line("---").kind, LineKind::Rule);
+        assert_eq!(parse_line("#hashtag").kind, LineKind::Plain);
+        assert_eq!(parse_line("3.14 is pi").kind, LineKind::Plain);
     }
 
     #[test]
