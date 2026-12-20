@@ -123,6 +123,8 @@ struct Chat {
     status: String,
     /// Herdr's title for the pane: the name you gave it, else the terminal title.
     terminal_title: Option<String>,
+    /// `terminal_title` is a name you gave the pane in Herdr.
+    pane_named: bool,
     session: Option<Session>,
     /// While working: what Claude is doing, as Herdr reports it (the running
     /// tool's description), e.g. "Run the tests".
@@ -134,6 +136,9 @@ struct Session {
     path: PathBuf,
     /// Claude's own name for the session, when it has one.
     name: Option<String>,
+    /// The one-line summary the conv-brief mod keeps for it
+    /// (`~/.claude/briefs/<session>.json`); Herdr shows it as the pane's title.
+    brief: Option<String>,
 }
 
 /// The Claude terminals, in the app's space order.
@@ -193,14 +198,16 @@ fn chats(ls: &Value, layout: &AppLayout, get: impl Fn(&str) -> Option<Value>) ->
             let details = get(&terminal);
             // The pane's name in Herdr, else its title (what Claude calls the session).
             let pane_title = details.as_ref().and_then(|d| d["title"].as_str()).map(clean_title);
-            let title =
-                layout.names.get(&terminal).cloned().or(pane_title).filter(|t| !t.is_empty() && t != GENERIC_TITLE);
+            let named = layout.names.get(&terminal).cloned();
+            let pane_named = named.is_some();
+            let title = named.or(pane_title).filter(|t| !t.is_empty() && t != GENERIC_TITLE);
             let pid = details.as_ref().and_then(|d| d["foreground"]["pid"].as_u64());
             let rank = layout.spaces.iter().position(|s| *s == project).unwrap_or(usize::MAX);
             let chat = Chat {
                 project,
                 status: t["status"].as_str().unwrap_or("idle").to_string(),
                 terminal_title: title,
+                pane_named,
                 session: pid.and_then(session),
                 step: details
                     .as_ref()
@@ -271,9 +278,14 @@ fn status_tag(status: &str) -> Option<&'static str> {
 
 impl Chat {
     fn title(&self, t: &Transcript) -> String {
+        // Your name for the pane, then what Herdr's pane header shows (the brief's
+        // summary), then the terminal title, then Claude's session name.
+        let named = self.terminal_title.clone().filter(|_| self.pane_named);
+        let brief = self.session.as_ref().and_then(|s| s.brief.clone());
         let name = self.session.as_ref().and_then(|s| s.name.clone());
-        self.terminal_title
-            .clone()
+        named
+            .or(brief)
+            .or_else(|| self.terminal_title.clone())
             .or(name)
             .or_else(|| t.title.clone())
             .or_else(|| t.messages.iter().find(|m| m.0 == Speaker::User).map(|m| chat::summary(&m.1)))
@@ -613,7 +625,14 @@ fn session(pid: u64) -> Option<Session> {
     let cwd = meta["cwd"].as_str().unwrap_or_default();
     let guess = projects.join(project_dir_name(cwd)).join(format!("{id}.jsonl"));
     let path = if guess.is_file() { guess } else { find_session_file(&projects, id)? };
-    Some(Session { path, name: meta["name"].as_str().map(str::to_string) })
+    Some(Session { path, name: meta["name"].as_str().map(str::to_string), brief: brief_summary(id) })
+}
+
+/// The conv-brief mod's summary of session `id`, if it keeps one.
+fn brief_summary(id: &str) -> Option<String> {
+    let file = std::fs::read_to_string(home().join(format!(".claude/briefs/{id}.json"))).ok()?;
+    let brief: Value = serde_json::from_str(&file).ok()?;
+    brief["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 /// Claude Code's folder name for a working directory: every other character as `-`.
@@ -703,6 +722,7 @@ mod tests {
             project: project.into(),
             status: status.into(),
             terminal_title: title.map(str::to_string),
+            pane_named: false,
             session: None,
             step: None,
         }
@@ -730,6 +750,22 @@ mod tests {
         let got = chats(&ls(), &layout, get);
         let titles: Vec<_> = got.iter().map(|c| (c.terminal.as_str(), c.terminal_title.as_deref())).collect();
         assert_eq!(titles, [("t1", Some("Inbox triage")), ("t2", None)]);
+    }
+
+    #[test]
+    fn title_prefers_pane_name_then_brief_then_terminal_title() {
+        let brief = Session { path: "/nope".into(), name: Some("slug-1".into()), brief: Some("Fix the build".into()) };
+        let mut c = chat("t1", "home", "idle", Some("Terminal title"));
+        let t = Transcript::default();
+        assert_eq!(c.title(&t), "Terminal title");
+        c.session = Some(brief);
+        assert_eq!(c.title(&t), "Fix the build");
+        c.pane_named = true;
+        assert_eq!(c.title(&t), "Terminal title");
+        c.terminal_title = None;
+        c.pane_named = false;
+        c.session.as_mut().unwrap().brief = None;
+        assert_eq!(c.title(&t), "slug-1");
     }
 
     #[test]

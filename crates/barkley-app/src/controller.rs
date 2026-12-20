@@ -330,6 +330,15 @@ impl Controller {
     }
 
     /// Replace the input's text, resizing the bar to fit.
+    fn clear_input(&self) -> bool {
+        if self.ui().field.stringValue().length() == 0 {
+            return false;
+        }
+        self.set_field("");
+        self.query_changed();
+        true
+    }
+
     fn set_field(&self, text: &str) {
         let ui = self.ui();
         ui.field.setStringValue(&NSString::from_str(text));
@@ -1020,6 +1029,11 @@ fn shift_held() -> bool {
     objc2_app_kit::NSApplication::sharedApplication(mtm)
         .currentEvent()
         .is_some_and(|e| e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift))
+}
+
+/// ⌃C: empty the input, like a shell. False when it's already empty.
+pub fn clear_input() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.clear_input()))
 }
 
 pub fn copy_block() -> bool {

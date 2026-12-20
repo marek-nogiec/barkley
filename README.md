@@ -43,6 +43,7 @@ System Settings → General → Login Items.
 | keyword + Space or Tab (`cl `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
 | ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
 | ← on an empty input in a chat | back to the plugin's list |
+| ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
 | ⌘C / ⌘R on a selected block | copy it / quote it in your next reply |

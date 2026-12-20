@@ -85,6 +85,7 @@ define_class!(
                 true
             } else if (is_command(event, "c") && controller::copy_block())
                 || (is_command(event, "r") && controller::quote_block())
+                || (is_control(event, "c") && controller::clear_input())
             {
                 true
             } else {
@@ -209,6 +210,13 @@ fn command_digit(event: &NSEvent) -> Option<usize> {
 /// ⌘ plus exactly `key` (no other modifiers).
 fn is_command(event: &NSEvent, key: &str) -> bool {
     command_chars(event).is_some_and(|c| c.eq_ignore_ascii_case(key))
+}
+
+/// ⌃ plus exactly `key` (no other modifiers).
+fn is_control(event: &NSEvent, key: &str) -> bool {
+    let flags = event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+    flags == NSEventModifierFlags::Control
+        && event.charactersIgnoringModifiers().is_some_and(|c| c.to_string().eq_ignore_ascii_case(key))
 }
 
 /// The key pressed with ⌘ alone, or None if other modifiers are held.
