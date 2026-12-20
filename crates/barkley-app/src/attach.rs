@@ -48,7 +48,7 @@ pub fn keep(path: &str) -> String {
         let name = Path::new(path).file_name()?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
         clean_up_drops();
-        let dir = drops_dir()?.join(stamp.to_string());
+        let dir = cache_dir("dropped")?.join(stamp.to_string());
         std::fs::create_dir_all(&dir).ok()?;
         let to = dir.join(name);
         std::fs::copy(path, &to).ok()?;
@@ -57,16 +57,18 @@ pub fn keep(path: &str) -> String {
     copy().unwrap_or_else(|| path.to_string())
 }
 
-/// How long copied drops are kept.
+/// How long copied drops and pasted images are kept.
 const DROP_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-fn drops_dir() -> Option<std::path::PathBuf> {
-    Some(Path::new(&std::env::var_os("HOME")?).join("Library/Caches/barkley/dropped"))
+/// Barkley's cache folder `name` (`dropped`, `pasted`).
+fn cache_dir(name: &str) -> Option<std::path::PathBuf> {
+    Some(Path::new(&std::env::var_os("HOME")?).join("Library/Caches/barkley").join(name))
 }
 
-/// Forget copied drops older than a day (their chats then show the path as text).
+/// Forget copied drops and pasted images older than a day (their chats then
+/// show the path as text).
 pub fn clean_up_drops() {
-    if let Some(dir) = drops_dir() {
+    for dir in ["dropped", "pasted"].into_iter().filter_map(cache_dir) {
         clean_up(&dir, DROP_TTL);
     }
 }
@@ -121,7 +123,8 @@ pub fn pasted_files() -> Vec<String> {
 
 /// A pasted image as a file the plugin can read: in Barkley's cache folder.
 fn save_pasted(png: &[u8]) -> Option<String> {
-    let dir = Path::new(&std::env::var_os("HOME")?).join("Library/Caches/barkley/pasted");
+    clean_up_drops();
+    let dir = cache_dir("pasted")?;
     std::fs::create_dir_all(&dir).ok()?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
     let path = dir.join(format!("Pasted image {stamp}.png"));
