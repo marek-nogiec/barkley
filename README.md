@@ -43,6 +43,7 @@ System Settings → General → Login Items.
 | keyword + Space or Tab (`cl `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
 | ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
 | ← on an empty input in a chat | back to the plugin's list |
+| ← on an empty input in a plugin's list | out to plain search |
 | ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
@@ -69,6 +70,8 @@ menu-bar icon → **Open Config File**. **Reload Config & Plugins** applies plug
 changes need a restart.
 
 ```toml
+default_plugin = ""        # keyword the panel opens in, e.g. "h"; ⌫ or ← on an empty input leaves it
+
 [hotkey]
 double_cmd = true          # needs Accessibility
 chord = "alt+space"        # "" disables; e.g. "cmd+shift+space"

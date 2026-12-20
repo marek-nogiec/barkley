@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use barkley_plugin::{Event, Item, Node, Speaker, Status, TextStyle, View, chat};
 use serde_json::Value;
@@ -35,13 +35,26 @@ struct Sent {
     at: Instant,
 }
 
+/// What the request handler and the queue sender share.
+struct Outbox {
+    sent: Option<Sent>,
+    /// Per terminal: sent while Claude was busy, waiting their turn. ↑ takes the
+    /// newest back. Saved to disk, so a Barkley restart doesn't lose them.
+    queues: HashMap<String, VecDeque<String>>,
+}
+
+impl Outbox {
+    fn recently_sent(&self, terminal: &str) -> bool {
+        self.sent.as_ref().is_some_and(|s| s.terminal == terminal && s.at.elapsed() < BUSY_AFTER_SEND)
+    }
+}
+
 fn main() {
-    let mut sent: Option<Sent> = None;
     // Sends run in the background (`hc send` waits while you're mid-draft in
     // that terminal); their errors show on the next view.
     let failures: Failures = Arc::default();
-    // Per terminal: sent while Claude was busy, waiting their turn. ↑ takes the newest back.
-    let mut queues: HashMap<String, VecDeque<String>> = HashMap::new();
+    let outbox = Arc::new(Mutex::new(Outbox { sent: None, queues: load_queues() }));
+    send_queued_when_free(Arc::clone(&outbox), Arc::clone(&failures));
     // Finished chats you've opened here: no longer "done" (blue) in the list.
     // Herdr only clears that when you focus the terminal in its window.
     let mut seen: HashSet<String> = HashSet::new();
@@ -62,12 +75,15 @@ fn main() {
                 .placeholder("Reply…");
         };
         let text = req.query.trim();
-        let queue = queues.entry(terminal.to_string()).or_default();
-        let mut error = failures.lock().ok().and_then(|mut f| f.remove(terminal));
-        let mut recalled = None;
         let menu = chat.menu();
+        let mut error = failures.lock().ok().and_then(|mut f| f.remove(terminal));
+        let mut guard = lock(&outbox);
+        let Outbox { sent, queues } = &mut *guard;
         let busy = chat.status == "working"
             || sent.as_ref().is_some_and(|s| s.terminal == terminal && s.at.elapsed() < BUSY_AFTER_SEND);
+        let before = queues.get(terminal).cloned().unwrap_or_default();
+        let queue = queues.entry(terminal.to_string()).or_default();
+        let mut recalled = None;
         if req.event == Event::Recall {
             recalled = queue.pop_back();
         } else if req.event == Event::Submit && !text.is_empty() {
@@ -79,7 +95,7 @@ fn main() {
                     None
                 }
                 None => {
-                    send(terminal, text, &mut sent, &failures);
+                    send(terminal, text, sent, &failures);
                     None
                 }
             };
@@ -89,9 +105,13 @@ fn main() {
             && let Some(next) = queue.pop_front()
         {
             // Claude is free again: the oldest queued message goes now.
-            send(terminal, &next, &mut sent, &failures);
+            send(terminal, &next, sent, &failures);
         }
-        let view = chat.view(&mut sent, menu, queue, error);
+        let view = chat.view(sent, menu, queue, error);
+        if *queue != before {
+            queues.retain(|_, q| !q.is_empty());
+            save_queues(queues);
+        }
         match recalled {
             Some(text) => view.input(text),
             None => view,
@@ -101,6 +121,41 @@ fn main() {
 
 /// How long after sending Claude counts as busy, before Herdr has seen it start.
 const BUSY_AFTER_SEND: Duration = Duration::from_secs(3);
+
+/// Sends each terminal's oldest queued message once its Claude is free, even
+/// with the panel closed (views are only asked for while it's open).
+fn send_queued_when_free(outbox: Arc<Mutex<Outbox>>, failures: Failures) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(QUEUE_POLL);
+            let waiting: Vec<String> =
+                lock(&outbox).queues.iter().filter(|(_, q)| !q.is_empty()).map(|(t, _)| t.clone()).collect();
+            for terminal in waiting {
+                let Ok(info) = hc(&["get", &terminal]) else { continue };
+                let status = info["status"]["state"].as_str().unwrap_or_default();
+                if matches!(status, "working" | "blocked") {
+                    continue;
+                }
+                let mut guard = lock(&outbox);
+                if guard.recently_sent(&terminal) {
+                    continue;
+                }
+                let Outbox { sent, queues } = &mut *guard;
+                if let Some(next) = queues.get_mut(&terminal).and_then(VecDeque::pop_front) {
+                    send(&terminal, &next, sent, &failures);
+                    queues.retain(|_, q| !q.is_empty());
+                    save_queues(queues);
+                }
+            }
+        }
+    });
+}
+
+const QUEUE_POLL: Duration = Duration::from_secs(2);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Why a background send failed, by terminal.
 type Failures = Arc<Mutex<HashMap<String, String>>>;
@@ -148,7 +203,32 @@ struct Session {
 /// The Claude terminals, in the app's space order.
 fn load_chats() -> Result<Vec<Chat>, String> {
     let ls = hc(&["ls"])?;
-    Ok(chats(&ls, &AppLayout::load(), |t| hc(&["get", t]).ok()))
+    let mut chats = chats(&ls, &AppLayout::load(), |t| hc(&["get", t]).ok());
+    sort_by_activity(&mut chats, |c| {
+        let path = &c.session.as_ref()?.path;
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    });
+    Ok(chats)
+}
+
+/// Projects with a working or waiting chat first, then the rest; each set,
+/// and the chats in a project, most recently active first.
+fn sort_by_activity(chats: &mut [Chat], last_active: impl Fn(&Chat) -> Option<SystemTime>) {
+    let when: Vec<SystemTime> = chats.iter().map(|c| last_active(c).unwrap_or(SystemTime::UNIX_EPOCH)).collect();
+    let mut projects: HashMap<&str, (bool, SystemTime)> = HashMap::new();
+    for (c, t) in chats.iter().zip(&when) {
+        let p = projects.entry(&c.project).or_insert((false, SystemTime::UNIX_EPOCH));
+        p.0 |= matches!(c.status.as_str(), "working" | "blocked");
+        p.1 = p.1.max(*t);
+    }
+    let key = |i: usize| {
+        let (active, latest) = projects[chats[i].project.as_str()];
+        (std::cmp::Reverse(active), std::cmp::Reverse(latest), chats[i].project.clone(), std::cmp::Reverse(when[i]))
+    };
+    let mut order: Vec<usize> = (0..chats.len()).collect();
+    order.sort_by_key(|&i| key(i));
+    let sorted: Vec<Chat> = order.iter().map(|&i| chats[i].clone()).collect();
+    chats.clone_from_slice(&sorted);
 }
 
 /// What the Herdr app window shows: its spaces top to bottom, and the names
@@ -264,6 +344,23 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn queues_file() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/barkley/mini-herdr-queues.json"))
+}
+
+fn load_queues() -> HashMap<String, VecDeque<String>> {
+    let text = queues_file().and_then(|p| std::fs::read_to_string(p).ok());
+    text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_queues(queues: &HashMap<String, VecDeque<String>>) {
+    let Some(path) = queues_file() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = serde_json::to_string(queues).map(|json| std::fs::write(path, json));
 }
 
 /// Remember the open chat if it's finished; show finished chats you've opened
@@ -882,6 +979,30 @@ mod tests {
         let screen = "⏺ Done.\n\n· Channeling… (11s · ↓ 925 tokens)      │\n  ⎿ Tip: use /plan\n────\n❯ \n";
         assert_eq!(spinner_line(screen).as_deref(), Some("Channeling… (11s · ↓ 925 tokens)"));
         assert_eq!(spinner_line("❯ hello…\n• a list item"), None);
+    }
+
+    #[test]
+    fn active_projects_first_then_most_recent() {
+        let mut chats = vec![
+            chat("t1", "old", "idle", None),
+            chat("t2", "recent", "idle", None),
+            chat("t3", "busy", "idle", None),
+            chat("t4", "busy", "working", None),
+            chat("t5", "recent", "idle", None),
+        ];
+        let age = |c: &Chat| {
+            let secs = match c.terminal.as_str() {
+                "t1" => 10,
+                "t2" => 50,
+                "t3" => 30,
+                "t4" => 20,
+                _ => 40,
+            };
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+        };
+        sort_by_activity(&mut chats, age);
+        let order: Vec<&str> = chats.iter().map(|c| c.terminal.as_str()).collect();
+        assert_eq!(order, ["t3", "t4", "t2", "t5", "t1"]);
     }
 
     #[test]

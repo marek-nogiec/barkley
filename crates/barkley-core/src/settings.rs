@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG: &str = r#"# Barkley config. Changes apply on restart (or "Reload plugins" for the plugins section).
 
+# Keyword of a plugin the panel opens in, e.g. "h". ⌫ or ← on an empty input
+# leaves it for plain search. "" opens plain search.
+default_plugin = ""
+
 [hotkey]
 # Double-tap Command to toggle the panel. Needs Accessibility permission.
 double_cmd = true
@@ -28,6 +32,8 @@ dir = "~/Library/Application Support/Barkley/plugins"
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Keyword of the plugin the panel opens pinned to; empty: plain search.
+    pub default_plugin: String,
     pub hotkey: HotkeySettings,
     pub plugins: PluginSettings,
     /// `[plugin.<folder-name>]` sections.

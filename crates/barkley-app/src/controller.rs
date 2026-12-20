@@ -320,6 +320,13 @@ impl Controller {
         } else if cmd == sel!(moveLeft:) && scoped && self.ui().field.stringValue().length() == 0 {
             // ← on an empty input: out of the chat, back to the plugin's list.
             self.leave_scope();
+        } else if cmd == sel!(moveLeft:)
+            && self.ivars().pin.borrow().is_some()
+            && self.ui().field.stringValue().length() == 0
+        {
+            // …and from the plugin's list out to plain search.
+            self.set_pin(None);
+            self.query_changed();
         } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
             // ⌫ on an empty input steps out: quote → queued text back into the
             // input → scope → plugin list → no pin.
@@ -591,6 +598,16 @@ impl Controller {
         // A scope's plugin keeps working while hidden; reopening shows its list.
         self.leave_scope();
         let ui = self.ui();
+        // An empty panel opens in the default plugin, if there is one.
+        // (Not in smoke runs: their query names the plugin itself.)
+        let smoke = std::env::var_os("BARKLEY_SMOKE").is_some();
+        if !smoke && self.ivars().pin.borrow().is_none() && ui.field.stringValue().length() == 0 {
+            let keyword = self.ivars().settings.borrow().default_plugin.clone();
+            let label = self.ivars().dispatcher.borrow().by_keyword(&keyword).map(|p| p.name().to_string());
+            if let Some(label) = label.filter(|_| !keyword.is_empty()) {
+                self.set_pin(Some(Pin { keyword, label }));
+            }
+        }
         let started = Instant::now();
         self.ivars().shown.set(true);
         self.ivars().visibility.set(self.ivars().visibility.get() + 1);
