@@ -101,6 +101,8 @@ struct Transcript {
     messages: Vec<Message>,
     /// Messages sent but not answered yet.
     pending: usize,
+    /// What the reply is waiting on, e.g. a web search.
+    activity: Option<String>,
     error: Option<String>,
 }
 
@@ -135,20 +137,36 @@ impl Conv {
         let _ = self.queue.send(text);
     }
 
-    /// One question → one answer, streamed into the last message.
+    /// One question → one answer, streamed into the last message. A turn that
+    /// uses tools spans several API messages; their texts join as paragraphs.
     fn turn(&self, client: &mut SyncClient, text: String) -> Result<(), String> {
         lock(&self.state).messages.push(Message { role: Role::Assistant, text: String::new() });
         let stream = client.query_stream(ClaudeInput::user_message_without_session(text)).map_err(|e| e.to_string())?;
         let mut done = false;
+        // Where the current API message's text starts in the answer.
+        let mut start = 0;
         for out in stream {
             match out.map_err(|e| e.to_string())? {
-                ClaudeOutput::StreamEvent(ev) => {
-                    if let StreamEvent::ContentBlockDelta(d) = ev.event
-                        && let ContentDelta::Text(t) = d.delta
-                    {
-                        self.with_answer(|a| a.push_str(&t.text));
+                ClaudeOutput::StreamEvent(ev) => match ev.event {
+                    StreamEvent::MessageStart(_) => self.with_answer(|a| start = a.len()),
+                    StreamEvent::ContentBlockStart(b) => {
+                        if let ContentBlock::ToolUse(t) = b.content_block {
+                            self.set_activity(Some(activity(&t.name, &t.input)));
+                        }
                     }
-                }
+                    StreamEvent::ContentBlockDelta(d) => {
+                        if let ContentDelta::Text(t) = d.delta {
+                            self.set_activity(None);
+                            self.with_answer(|a| {
+                                if a.len() == start && start > 0 {
+                                    a.push_str("\n\n");
+                                }
+                                a.push_str(&t.text);
+                            });
+                        }
+                    }
+                    _ => {}
+                },
                 // The finished message is authoritative (covers missed deltas).
                 ClaudeOutput::Assistant(msg) => {
                     let full: String = msg
@@ -158,7 +176,20 @@ impl Conv {
                         .filter_map(|b| if let ContentBlock::Text(t) = b { Some(t.text.as_str()) } else { None })
                         .collect();
                     if !full.is_empty() {
-                        self.with_answer(|a| *a = full);
+                        self.with_answer(|a| {
+                            a.truncate(start);
+                            if start > 0 {
+                                a.push_str("\n\n");
+                            }
+                            a.push_str(&full);
+                        });
+                    }
+                    // The tool's input is complete here, so the label can name it.
+                    if let Some(t) = msg.message.content.iter().rev().find_map(|b| match b {
+                        ContentBlock::ToolUse(t) => Some(t),
+                        _ => None,
+                    }) {
+                        self.set_activity(Some(activity(&t.name, &t.input)));
                     }
                 }
                 ClaudeOutput::Error(e) => self.with_answer(|a| {
@@ -183,7 +214,12 @@ impl Conv {
         }
         let mut s = lock(&self.state);
         s.pending = s.pending.saturating_sub(1);
+        s.activity = None;
         if done { Ok(()) } else { Err("claude exited".into()) }
+    }
+
+    fn set_activity(&self, activity: Option<String>) {
+        lock(&self.state).activity = activity;
     }
 
     fn with_answer(&self, f: impl FnOnce(&mut String)) {
@@ -214,6 +250,8 @@ impl Conv {
         let waiting = s.messages.last().is_none_or(|m| m.role == Role::User || m.text.is_empty());
         if let Some(e) = &s.error {
             nodes.push(Node::styled(e, TextStyle::Error));
+        } else if busy && let Some(a) = &s.activity {
+            nodes.push(Node::spinner(Some(a.as_str())));
         } else if busy && waiting {
             nodes.push(Node::spinner(Some("Thinking…")));
         }
@@ -301,6 +339,19 @@ fn blocks(text: &str) -> Vec<Node> {
     out
 }
 
+/// The spinner label while a tool runs, e.g. "Searching the web: rust 2026".
+fn activity(tool: &str, input: &serde_json::Value) -> String {
+    let arg = |k: &str| input.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+    match tool {
+        "WebSearch" => arg("query").map_or("Searching the web…".into(), |q| format!("Searching the web: {q}")),
+        "WebFetch" => arg("url").map_or("Reading a page…".into(), |u| {
+            let host = u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
+            format!("Reading {host}")
+        }),
+        other => format!("Using {other}…"),
+    }
+}
+
 /// Text squeezed onto one row: whitespace collapsed, inline markup removed.
 fn one_line(s: &str) -> String {
     s.replace("**", "").replace(['*', '`'], "").split_whitespace().collect::<Vec<_>>().join(" ")
@@ -310,13 +361,16 @@ fn one_line(s: &str) -> String {
 fn spawn_claude() -> Result<(SyncClient, Arc<Mutex<String>>), String> {
     let env = |k: &str, default: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or(default.into());
     let bin = claude_bin().ok_or("Claude Code (claude) not found. Install it, or set BARKLEY_CLAUDE_BIN.")?;
+    let tools = env("BARKLEY_CLAUDE_TOOLS", "WebSearch,WebFetch");
     let mut cmd = Command::new(&bin);
     cmd.args(["--print", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json"])
         .arg("--include-partial-messages")
         .args(["--model", &env("BARKLEY_CLAUDE_MODEL", "sonnet")])
         .args(["--effort", &env("BARKLEY_CLAUDE_EFFORT", "medium")])
-        // A plain chat: no tools, no MCP servers, nothing saved to `claude --resume`.
-        .args(["--tools", ""])
+        // Web search and fetch only (allowed up front: `--print` can't ask), no MCP
+        // servers, nothing saved to `claude --resume`. BARKLEY_CLAUDE_TOOLS widens it.
+        .args(["--tools", &tools])
+        .args(["--allowedTools", &tools])
         .arg("--strict-mcp-config")
         .arg("--no-session-persistence")
         .args(["--system-prompt", SYSTEM_PROMPT]);
@@ -380,9 +434,27 @@ mod tests {
         let transcript = Transcript {
             messages: messages.iter().map(|(role, t)| Message { role: *role, text: t.to_string() }).collect(),
             pending,
+            activity: None,
             error: None,
         };
         Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), queue })
+    }
+
+    #[test]
+    fn tool_activity_names_what_it_does() {
+        let q = serde_json::json!({"query": "rust 2026"});
+        assert_eq!(activity("WebSearch", &q), "Searching the web: rust 2026");
+        let u = serde_json::json!({"url": "https://docs.rs/serde/latest"});
+        assert_eq!(activity("WebFetch", &u), "Reading docs.rs");
+        assert_eq!(activity("WebSearch", &serde_json::json!({})), "Searching the web…");
+    }
+
+    #[test]
+    fn running_tool_shows_in_the_spinner() {
+        let c = conv("c1", &[(Role::User, "news?"), (Role::Assistant, "")], 1);
+        lock(&c.state).activity = Some("Searching the web: news".into());
+        let json = serde_json::to_string(&c.view()).unwrap();
+        assert!(json.contains("Searching the web: news"), "{json}");
     }
 
     #[test]
