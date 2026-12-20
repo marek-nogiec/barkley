@@ -112,8 +112,15 @@ fn main() {
             send(terminal, &next, sent, &failures);
         }
         let view = chat.view(sent, menu, queue, error).key("shift+tab");
-        let view = match read_screen(terminal, 0).ok().as_deref().and_then(mode_line) {
+        let screen = read_screen(terminal, 0).ok().unwrap_or_default();
+        let view = match mode_line(&screen) {
             Some(mode) => view.footer(mode),
+            None => view,
+        };
+        // What Claude proposes typing next, while it waits for you.
+        let idle = matches!(chat.status.as_str(), "idle" | "done");
+        let view = match suggestion(&screen).filter(|_| idle && queue.is_empty()) {
+            Some(text) => view.suggestion(text),
             None => view,
         };
         if *queue != before {
@@ -393,6 +400,20 @@ fn mode_line(screen: &str) -> Option<String> {
     let mut out: Vec<String> = mode.into_iter().map(str::to_string).collect();
     out.extend(parts.iter().map(|p| p.replace("(shift+tab to cycle)", "(⇧⇥ to cycle)")));
     (!out.is_empty()).then(|| out.join(" · "))
+}
+
+/// The text in Claude Code's input box (`❯ …` between the two rules above
+/// its mode line): a suggested prompt, or Claude's own `Try "…"` hint, unquoted.
+fn suggestion(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let mode = lines.iter().rposition(|l| l.contains("shift+tab to cycle") || l.contains("for shortcuts"))?;
+    let bottom = (mode.saturating_sub(3)..mode).rev().find(|&i| is_rule(lines[i].trim()))?;
+    let top = (bottom.saturating_sub(8)..bottom).rev().find(|&i| is_rule(lines[i].trim()))?;
+    let box_lines: Vec<&str> = lines[top + 1..bottom].iter().map(|l| l.trim()).collect();
+    let text = box_lines.join(" ");
+    let text = text.strip_prefix('❯')?.trim();
+    let text = text.strip_prefix("Try \"").and_then(|t| t.strip_suffix('"')).unwrap_or(text);
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// `text` then the dropped files' paths, as a terminal drop types them
@@ -1036,6 +1057,18 @@ mod tests {
         assert!(matches_words("", "anything"));
         assert!(matches_words("jelly lan", "dockerized lan-only jellyfin configs"));
         assert!(!matches_words("jelly barkley", "dockerized lan-only jellyfin configs"));
+    }
+
+    #[test]
+    fn suggestion_from_the_input_box() {
+        let rule = "─".repeat(40);
+        let screen = |input: &str| {
+            format!("reply\n{rule}\n❯ {input}\n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")
+        };
+        assert_eq!(suggestion(&screen("fix the dead rows")).as_deref(), Some("fix the dead rows"));
+        assert_eq!(suggestion(&screen("Try \"how does it work?\"")).as_deref(), Some("how does it work?"));
+        assert_eq!(suggestion(&screen("")), None);
+        assert_eq!(suggestion("just a shell\n$ "), None);
     }
 
     #[test]

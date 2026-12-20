@@ -48,6 +48,7 @@ System Settings → General → Login Items.
 | ⌘V in a chat with a copied file or image | attached the same way (copied text still pastes as text) |
 | → at the end of the input, on a row that opens a chat | opens it, like Enter |
 | ⇧⇥ in a Herdr chat | cycles Claude's mode (shown under the input) |
+| Tab or → in a chat's empty input | takes the suggested message (Claude Code's proposed prompt, shown dimmed) |
 | ⌃C | clear the input |
 | Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
 | ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
@@ -335,7 +336,8 @@ after that long; how progress and streaming show up), `scope` (below), `recall: 
 text: ↑ or ⌫ in the empty input sends `"event": "recall"`, and the plugin hands the text back), `input`
 (replaces the input's text, e.g. what a recall took back), `footer` (a small line under the input, e.g.
 a mode) and `keys` (keys the plugin handles, e.g. `["shift+tab"]`: pressing one sends
-`"event": "key"` with `"key": "shift+tab"`).
+`"event": "key"` with `"key": "shift+tab"`) and `suggestion` (a proposed next message, shown in the empty
+input; Tab or → puts it in the input).
 
 **Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
 leave (⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing

@@ -291,7 +291,9 @@ impl Controller {
         if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
             return false; // move the caret between lines
         }
-        if let Some(key) = key_name(cmd).filter(|k| self.view_wants_key(k)) {
+        if (cmd == sel!(insertTab:) || cmd == sel!(moveRight:)) && scoped && self.take_suggestion() {
+            // Tab or → on an empty input: the suggested message, to edit or send.
+        } else if let Some(key) = key_name(cmd).filter(|k| self.view_wants_key(k)) {
             self.send_key(key);
         } else if cmd == sel!(moveRight:) && !scoped && self.caret_at_end() && self.selected_enters() {
             // → on a row that opens something (a chat): open it, like Enter.
@@ -486,6 +488,17 @@ impl Controller {
     }
 
     /// Ask the plugin for its last queued text; its answer puts it in the input.
+    /// Put the view's suggestion in the empty input. False: nothing to take.
+    fn take_suggestion(&self) -> bool {
+        if self.ui().field.stringValue().length() > 0 {
+            return false;
+        }
+        let Some(text) = self.ivars().view.borrow().suggestion.clone() else { return false };
+        self.set_field(&text);
+        self.focus_field_at_end();
+        true
+    }
+
     fn view_wants_key(&self, key: &str) -> bool {
         self.ivars().scope.borrow().is_some() && self.ivars().view.borrow().keys.iter().any(|k| k == key)
     }
@@ -809,7 +822,8 @@ impl Controller {
         *self.ivars().items.borrow_mut() = items;
         self.ivars().selected.set(None);
         ui.table.reloadData();
-        ui.set_placeholder(view.placeholder.as_deref().unwrap_or(PLACEHOLDER));
+        let placeholder = view.suggestion.as_deref().or(view.placeholder.as_deref()).unwrap_or(PLACEHOLDER);
+        ui.set_placeholder(placeholder);
         ui.set_footer(view.footer.as_deref());
         ui.show_view(self.mtm(), &view, self.ivars().shown.get());
         // In a scope, rows wait for the arrows, so Enter still submits.

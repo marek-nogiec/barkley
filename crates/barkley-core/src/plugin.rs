@@ -167,6 +167,8 @@ pub struct View {
     pub footer: Option<String>,
     /// Keys the plugin handles (sent as `Event::Key`).
     pub keys: Vec<String>,
+    /// A proposed next message (Tab or → takes it).
+    pub suggestion: Option<String>,
 }
 
 /// One element; see `barkley_plugin::Node`.

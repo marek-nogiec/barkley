@@ -138,6 +138,10 @@ pub struct View {
     /// pressing one sends [`Event::Key`] with its name in `key`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
+    /// A proposed next message: shown in the empty input in place of the
+    /// placeholder; Tab or → puts it in the input to edit or send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
 }
 
 /// One element of a view.
@@ -291,6 +295,11 @@ impl View {
 
     pub fn footer(mut self, text: impl Into<String>) -> Self {
         self.footer = Some(text.into());
+        self
+    }
+
+    pub fn suggestion(mut self, text: impl Into<String>) -> Self {
+        self.suggestion = Some(text.into());
         self
     }
 
@@ -567,6 +576,7 @@ impl From<View> for Output {
                 input: None,
                 footer: None,
                 keys,
+                suggestion: None,
             } if keys.is_empty() => Output { items, view: None },
             view => Output { items: Vec::new(), view: Some(view) },
         }

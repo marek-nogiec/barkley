@@ -253,6 +253,7 @@ fn convert_view(items: Vec<proto::Item>, view: Option<proto::View>, dir: &Path, 
         input: v.input,
         footer: v.footer,
         keys: v.keys,
+        suggestion: v.suggestion,
     }
 }
 
