@@ -305,7 +305,15 @@ impl Chat {
         let transcript = Transcript::read(self.session.as_ref(), 2 * 1024 * 1024);
         let mut nodes: Vec<Node> = Vec::new();
         if self.session.is_some() {
-            nodes.extend(transcript.messages.iter().map(|(from, text)| Node::message(*from, text)));
+            // Only the newest unfinished call can still be running.
+            let last_open = transcript.entries.iter().rposition(|e| matches!(e, Entry::Tool { result: None, .. }));
+            nodes.extend(transcript.entries.iter().enumerate().map(|(i, e)| match e {
+                Entry::Said(from, text) => Node::message(*from, text),
+                Entry::Tool { name, input, result, .. } => {
+                    let running = result.is_none() && Some(i) == last_open && self.status == "working";
+                    chat::tool_use(name, input, result.as_ref().map(|(t, e)| (t.as_str(), *e)), running)
+                }
+            }));
         } else {
             nodes.push(Node::styled(
                 "This Claude doesn't say where its transcript is, so here's its terminal. \
@@ -543,9 +551,27 @@ fn is_rule(line: &str) -> bool {
 /// What a session file says: its messages (oldest first) and title.
 #[derive(Debug, Default)]
 struct Transcript {
+    /// What was said, a reply's pieces joined: for titles and summaries.
     messages: Vec<(Speaker, String)>,
+    /// What the chat shows: messages with the tool calls between them.
+    entries: Vec<Entry>,
     title: Option<String>,
 }
+
+#[derive(Debug, PartialEq)]
+enum Entry {
+    Said(Speaker, String),
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+        /// Its output and whether it failed; `None` until it finishes.
+        result: Option<(String, bool)>,
+    },
+}
+
+/// Entries shown in a chat, newest last.
+const MAX_ENTRIES: usize = 80;
 
 impl Transcript {
     /// The last `bytes` of the session file, parsed. Missing file: empty.
@@ -563,13 +589,16 @@ impl Transcript {
             match e["type"].as_str() {
                 Some("ai-title") => t.title = e["aiTitle"].as_str().map(str::to_string),
                 Some("user") => {
+                    t.fill_results(&e["message"]["content"]);
                     let text = text_of(&e["message"]["content"]);
                     // Tool results, slash commands and reminders aren't things you said.
                     if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
-                        t.messages.push((Speaker::User, text));
+                        t.messages.push((Speaker::User, text.clone()));
+                        t.entries.push(Entry::Said(Speaker::User, text));
                     }
                 }
                 Some("assistant") => {
+                    t.add_reply_blocks(&e["message"]["content"]);
                     let text = text_of(&e["message"]["content"]);
                     if text.trim().is_empty() {
                         continue;
@@ -588,7 +617,54 @@ impl Transcript {
         }
         let skip = t.messages.len().saturating_sub(MAX_MESSAGES);
         t.messages.drain(..skip);
+        let skip = t.entries.len().saturating_sub(MAX_ENTRIES);
+        t.entries.drain(..skip);
         t
+    }
+
+    /// A reply's text and tool calls, in order; text right after text joins it.
+    fn add_reply_blocks(&mut self, content: &Value) {
+        for block in content.as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text") => {
+                    let text = block["text"].as_str().unwrap_or_default();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    match self.entries.last_mut() {
+                        Some(Entry::Said(Speaker::Assistant, prev)) => {
+                            prev.push_str("\n\n");
+                            prev.push_str(text);
+                        }
+                        _ => self.entries.push(Entry::Said(Speaker::Assistant, text.to_string())),
+                    }
+                }
+                Some("tool_use") => self.entries.push(Entry::Tool {
+                    id: block["id"].as_str().unwrap_or_default().to_string(),
+                    name: block["name"].as_str().unwrap_or("tool").to_string(),
+                    input: block["input"].clone(),
+                    result: None,
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    /// Tool results in a user entry, onto the calls they answer.
+    fn fill_results(&mut self, content: &Value) {
+        for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+            let id = block["tool_use_id"].as_str().unwrap_or_default();
+            let output = match &block["content"] {
+                Value::String(s) => s.clone(),
+                other => text_of(other),
+            };
+            let failed = block["is_error"] == true;
+            if let Some(Entry::Tool { result, .. }) =
+                self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool { id: i, .. } if i == id))
+            {
+                *result = Some((output, failed));
+            }
+        }
     }
 
     fn last_reply(&self) -> String {
@@ -819,6 +895,10 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
         let t = Transcript::parse(&jsonl);
+        assert_eq!(t.entries.len(), 4, "{:?}", t.entries);
+        assert!(
+            matches!(&t.entries[2], Entry::Tool { name, result: Some((out, false)), .. } if name == "Bash" && out == "ok")
+        );
         assert_eq!(
             t.messages,
             [(Speaker::User, "fix it".to_string()), (Speaker::Assistant, "Looking.\n\nFixed.".to_string())]

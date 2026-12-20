@@ -95,12 +95,30 @@ struct Conv {
 enum Role {
     User,
     Assistant,
+    /// A tool call between the reply's messages; `Message::tool` holds it.
+    Tool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Message {
     role: Role,
     text: String,
+    tool: Option<ToolCall>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ToolCall {
+    id: String,
+    name: String,
+    input: serde_json::Value,
+    /// Its output and whether it failed; `None` while it runs.
+    result: Option<(String, bool)>,
+}
+
+impl Message {
+    fn said(role: Role, text: impl Into<String>) -> Self {
+        Self { role, text: text.into(), tool: None }
+    }
 }
 
 #[derive(Default)]
@@ -111,8 +129,6 @@ struct Transcript {
     /// Sent while a reply was being written; they go next, oldest first,
     /// and ↑ takes the newest back to edit.
     queued: VecDeque<String>,
-    /// What the reply is waiting on, e.g. a web search.
-    activity: Option<String>,
     error: Option<String>,
 }
 
@@ -152,7 +168,7 @@ impl Conv {
     fn next(&self) -> Option<String> {
         let mut s = lock(&self.state);
         let text = s.queued.pop_front()?;
-        s.messages.push(Message { role: Role::User, text: text.clone() });
+        s.messages.push(Message::said(Role::User, text.clone()));
         s.running = true;
         Some(text)
     }
@@ -162,37 +178,35 @@ impl Conv {
         lock(&self.state).queued.pop_back()
     }
 
-    /// One question → one answer, streamed into the last message. A turn that
-    /// uses tools spans several API messages; their texts join as paragraphs.
+    /// One question → one answer, streamed in. A turn that uses tools spans
+    /// several API messages: each gets its own reply entry, with the tool
+    /// calls (and their results) between them.
     fn turn(&self, client: &mut SyncClient, text: String) -> Result<(), String> {
-        lock(&self.state).messages.push(Message { role: Role::Assistant, text: String::new() });
+        let mut current = self.push(Message::said(Role::Assistant, ""));
         let stream = client.query_stream(ClaudeInput::user_message_without_session(text)).map_err(|e| e.to_string())?;
         let mut done = false;
-        // Where the current API message's text starts in the answer.
-        let mut start = 0;
         for out in stream {
             match out.map_err(|e| e.to_string())? {
                 ClaudeOutput::StreamEvent(ev) => match ev.event {
-                    StreamEvent::MessageStart(_) => self.with_answer(|a| start = a.len()),
-                    StreamEvent::ContentBlockStart(b) => {
-                        if let ContentBlock::ToolUse(t) = b.content_block {
-                            self.set_activity(Some(activity(&t.name, &t.input)));
+                    // A new API message after a tool call: a new reply entry.
+                    StreamEvent::MessageStart(_) => {
+                        let fresh = lock(&self.state)
+                            .messages
+                            .last()
+                            .is_some_and(|m| m.role == Role::Assistant && m.text.is_empty());
+                        if !fresh {
+                            current = self.push(Message::said(Role::Assistant, ""));
                         }
                     }
                     StreamEvent::ContentBlockDelta(d) => {
                         if let ContentDelta::Text(t) = d.delta {
-                            self.set_activity(None);
-                            self.with_answer(|a| {
-                                if a.len() == start && start > 0 {
-                                    a.push_str("\n\n");
-                                }
-                                a.push_str(&t.text);
-                            });
+                            self.edit(current, |m| m.text.push_str(&t.text));
                         }
                     }
                     _ => {}
                 },
-                // The finished message is authoritative (covers missed deltas).
+                // The finished message is authoritative (covers missed deltas),
+                // and its tool calls have their whole input.
                 ClaudeOutput::Assistant(msg) => {
                     let full: String = msg
                         .message
@@ -201,34 +215,33 @@ impl Conv {
                         .filter_map(|b| if let ContentBlock::Text(t) = b { Some(t.text.as_str()) } else { None })
                         .collect();
                     if !full.is_empty() {
-                        self.with_answer(|a| {
-                            a.truncate(start);
-                            if start > 0 {
-                                a.push_str("\n\n");
-                            }
-                            a.push_str(&full);
-                        });
+                        self.edit(current, |m| m.text = full);
                     }
-                    // The tool's input is complete here, so the label can name it.
-                    if let Some(t) = msg.message.content.iter().rev().find_map(|b| match b {
-                        ContentBlock::ToolUse(t) => Some(t),
-                        _ => None,
-                    }) {
-                        self.set_activity(Some(activity(&t.name, &t.input)));
+                    for block in &msg.message.content {
+                        if let ContentBlock::ToolUse(t) = block {
+                            self.add_tool(t);
+                        }
                     }
                 }
-                ClaudeOutput::Error(e) => self.with_answer(|a| {
-                    if a.is_empty() {
-                        *a = format!("Error: {}", e.error.message);
+                ClaudeOutput::User(msg) => {
+                    for block in &msg.message.content {
+                        if let ContentBlock::ToolResult(r) = block {
+                            self.finish_tool(r);
+                        }
+                    }
+                }
+                ClaudeOutput::Error(e) => self.edit(current, |m| {
+                    if m.text.is_empty() {
+                        m.text = format!("Error: {}", e.error.message);
                     }
                 }),
                 ClaudeOutput::Result(r) => {
                     if r.is_error {
                         let why = r.result.clone().or_else(|| r.errors.first().cloned());
                         let why = why.unwrap_or_else(|| "Claude Code reported an error".into());
-                        self.with_answer(|a| {
-                            if a.is_empty() {
-                                *a = format!("Error: {why}");
+                        self.edit(current, |m| {
+                            if m.text.is_empty() {
+                                m.text = format!("Error: {why}");
                             }
                         });
                     }
@@ -237,19 +250,46 @@ impl Conv {
                 _ => {}
             }
         }
-        let mut s = lock(&self.state);
-        s.running = false;
-        s.activity = None;
+        lock(&self.state).running = false;
         if done { Ok(()) } else { Err("claude exited".into()) }
     }
 
-    fn set_activity(&self, activity: Option<String>) {
-        lock(&self.state).activity = activity;
+    /// Append a message; returns its index.
+    fn push(&self, m: Message) -> usize {
+        let mut s = lock(&self.state);
+        s.messages.push(m);
+        s.messages.len() - 1
     }
 
-    fn with_answer(&self, f: impl FnOnce(&mut String)) {
-        if let Some(m) = lock(&self.state).messages.last_mut().filter(|m| m.role == Role::Assistant) {
-            f(&mut m.text);
+    fn edit(&self, index: usize, f: impl FnOnce(&mut Message)) {
+        if let Some(m) = lock(&self.state).messages.get_mut(index) {
+            f(m);
+        }
+    }
+
+    /// A tool call, once (the CLI can repeat a message per content block).
+    fn add_tool(&self, t: &claude_codes::io::ToolUseBlock) {
+        let mut s = lock(&self.state);
+        if s.messages.iter().any(|m| m.tool.as_ref().is_some_and(|c| c.id == t.id)) {
+            return;
+        }
+        let call = ToolCall { id: t.id.clone(), name: t.name.clone(), input: t.input.clone(), result: None };
+        s.messages.push(Message { role: Role::Tool, text: String::new(), tool: Some(call) });
+    }
+
+    fn finish_tool(&self, r: &claude_codes::io::ToolResultBlock) {
+        let output = match &r.content {
+            Some(claude_codes::io::ToolResultContent::Text(t)) => t.clone(),
+            Some(claude_codes::io::ToolResultContent::Structured(blocks)) => {
+                blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
+            }
+            None => String::new(),
+        };
+        let failed = r.is_error.unwrap_or(false);
+        let mut s = lock(&self.state);
+        if let Some(call) = s.messages.iter_mut().rev().filter_map(|m| m.tool.as_mut()).find(|c| c.id == r.tool_use_id)
+        {
+            call.result = Some((output, failed));
         }
     }
 
@@ -266,10 +306,14 @@ impl Conv {
         let mut nodes: Vec<Node> = s
             .messages
             .iter()
-            .filter(|m| !m.text.is_empty())
-            .map(|m| match m.role {
-                Role::User => Node::message(Speaker::User, &m.text),
-                Role::Assistant => Node::message(Speaker::Assistant, &m.text),
+            .filter(|m| !m.text.is_empty() || m.tool.is_some())
+            .map(|m| match (m.role, &m.tool) {
+                (Role::Tool, Some(c)) => {
+                    let result = c.result.as_ref().map(|(t, e)| (t.as_str(), *e));
+                    chat::tool_use(&c.name, &c.input, result, result.is_none() && s.running)
+                }
+                (Role::User, _) => Node::message(Speaker::User, &m.text),
+                _ => Node::message(Speaker::Assistant, &m.text),
             })
             .collect();
         let busy = (s.running || !s.queued.is_empty()) && s.error.is_none();
@@ -277,11 +321,13 @@ impl Conv {
         if !s.running {
             nodes.extend(s.queued.iter().map(|t| Node::message(Speaker::User, t)));
         }
-        let waiting = s.messages.last().is_none_or(|m| m.role == Role::User || m.text.is_empty());
+        // Waiting on the model, not on a running tool (that one has its own spinner).
+        let waiting = s.messages.last().is_none_or(|m| match &m.tool {
+            Some(c) => c.result.is_some(),
+            None => m.role == Role::User || m.text.is_empty(),
+        });
         if let Some(e) = &s.error {
             nodes.push(Node::styled(e, TextStyle::Error));
-        } else if busy && let Some(a) = &s.activity {
-            nodes.push(Node::spinner(Some(a.as_str())));
         } else if busy && waiting {
             nodes.push(Node::spinner(Some("Thinking…")));
         }
@@ -315,19 +361,6 @@ impl Conv {
         let item = Item::new(one_line(title)).subtitle(one_line(&subtitle)).symbol(ICON).verb("Open");
         let item = if s.running { item.tag("Writing…") } else { item };
         item.enter(&self.id)
-    }
-}
-
-/// The spinner label while a tool runs, e.g. "Searching the web: rust 2026".
-fn activity(tool: &str, input: &serde_json::Value) -> String {
-    let arg = |k: &str| input.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
-    match tool {
-        "WebSearch" => arg("query").map_or("Searching the web…".into(), |q| format!("Searching the web: {q}")),
-        "WebFetch" => arg("url").map_or("Reading a page…".into(), |u| {
-            let host = u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
-            format!("Reading {host}")
-        }),
-        other => format!("Using {other}…"),
     }
 }
 
@@ -411,30 +444,31 @@ mod tests {
     fn conv(id: &str, messages: &[(Role, &str)], pending: usize) -> Arc<Conv> {
         let (wake, _rx) = mpsc::channel();
         let transcript = Transcript {
-            messages: messages.iter().map(|(role, t)| Message { role: *role, text: t.to_string() }).collect(),
+            messages: messages.iter().map(|(role, t)| Message::said(*role, *t)).collect(),
             running: pending > 0,
             queued: VecDeque::new(),
-            activity: None,
             error: None,
         };
         Arc::new(Conv { id: id.into(), state: Mutex::new(transcript), wake })
     }
 
     #[test]
-    fn tool_activity_names_what_it_does() {
-        let q = serde_json::json!({"query": "rust 2026"});
-        assert_eq!(activity("WebSearch", &q), "Searching the web: rust 2026");
-        let u = serde_json::json!({"url": "https://docs.rs/serde/latest"});
-        assert_eq!(activity("WebFetch", &u), "Reading docs.rs");
-        assert_eq!(activity("WebSearch", &serde_json::json!({})), "Searching the web…");
-    }
-
-    #[test]
-    fn running_tool_shows_in_the_spinner() {
-        let c = conv("c1", &[(Role::User, "news?"), (Role::Assistant, "")], 1);
-        lock(&c.state).activity = Some("Searching the web: news".into());
+    fn tool_calls_show_between_replies_with_their_result() {
+        let c = conv("c1", &[(Role::User, "news?"), (Role::Assistant, "Let me look.")], 1);
+        let call = ToolCall {
+            id: "t1".into(),
+            name: "WebSearch".into(),
+            input: serde_json::json!({"query": "news today"}),
+            result: None,
+        };
+        c.push(Message { role: Role::Tool, text: String::new(), tool: Some(call) });
         let json = serde_json::to_string(&c.view()).unwrap();
-        assert!(json.contains("Searching the web: news"), "{json}");
+        assert!(json.contains(r#""detail":"news today","running":true"#), "{json}");
+        if let Some(call) = lock(&c.state).messages[2].tool.as_mut() {
+            call.result = Some(("Did 1 search".into(), false));
+        }
+        let json = serde_json::to_string(&c.view()).unwrap();
+        assert!(json.contains("Did 1 search") && json.contains("Thinking"), "{json}");
     }
 
     #[test]

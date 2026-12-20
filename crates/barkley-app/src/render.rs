@@ -10,7 +10,8 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBezierPath, NSBox, NSBoxType, NSColor, NSControlSize, NSFont, NSFontAttributeName,
-    NSFontDescriptorSymbolicTraits, NSFontWeightRegular, NSForegroundColorAttributeName, NSProgressIndicator,
+    NSFontDescriptorSymbolicTraits, NSFontDescriptorSystemDesignSerif, NSFontWeightRegular,
+    NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSProgressIndicator,
     NSProgressIndicatorStyle, NSScrollView, NSTextField, NSView,
 };
 use objc2_foundation::{
@@ -23,6 +24,9 @@ const PAD_X: f64 = 24.0;
 const PAD_Y: f64 = 16.0;
 const BODY: f64 = 15.0;
 const SECONDARY: f64 = 13.0;
+/// The reading style (chat messages): New York, a size up, roomy lines.
+const READING: f64 = 16.0;
+const READING_LINE_HEIGHT: f64 = 1.3;
 /// Insets inside a bubble.
 const BUBBLE_X: f64 = 12.0;
 const BUBBLE_Y: f64 = 7.0;
@@ -321,20 +325,28 @@ fn code_view(mtm: MainThreadMarker, text: &str, width: f64) -> Built {
 }
 
 fn text_view(mtm: MainThreadMarker, text: &str, style: TextStyle, align: Align, markdown: bool, width: f64) -> Built {
-    let size = if style == TextStyle::Secondary { SECONDARY } else { BODY };
+    let reading = style == TextStyle::Reading;
+    let size = match style {
+        TextStyle::Secondary => SECONDARY,
+        TextStyle::Reading => READING,
+        _ => BODY,
+    };
     let color = match style {
-        TextStyle::Body => NSColor::labelColor(),
+        TextStyle::Body | TextStyle::Reading => NSColor::labelColor(),
         TextStyle::Secondary => NSColor::secondaryLabelColor(),
         TextStyle::Error => NSColor::systemRedColor(),
     };
+    let font = if reading { serif(size) } else { NSFont::systemFontOfSize(size) };
     let l = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    l.setFont(Some(&NSFont::systemFontOfSize(size)));
+    l.setFont(Some(&font));
     l.setTextColor(Some(&color));
     l.setSelectable(true);
-    if markdown {
+    if markdown || reading {
         // Without this, selecting the text drops its formatting.
         l.setAllowsEditingTextAttributes(true);
-        l.setAttributedStringValue(&styled(text, size, &color));
+        let line_height = if reading { READING_LINE_HEIGHT } else { 1.0 };
+        let plain = if markdown { None } else { Some(text) };
+        l.setAttributedStringValue(&styled(text, &font, &color, line_height, plain));
     }
     let fit = l.cell().map_or(NSSize::new(width, size * 1.4), |c| {
         c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(width, 1.0e6)))
@@ -357,11 +369,31 @@ pub fn spinner(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSProgressIndic
     s
 }
 
-/// Inline markup → attributed string in the label's size and colour.
-fn styled(text: &str, size: f64, color: &NSColor) -> Retained<NSMutableAttributedString> {
+/// The system serif (New York) at `size`; SF if it's missing.
+fn serif(size: f64) -> Retained<NSFont> {
+    let sf = NSFont::systemFontOfSize(size);
+    let desc = sf.fontDescriptor().fontDescriptorWithDesign(unsafe { NSFontDescriptorSystemDesignSerif });
+    desc.and_then(|d| NSFont::fontWithDescriptor_size(&d, size)).unwrap_or(sf)
+}
+
+/// Inline markup → attributed string in `body`'s family and size, `color`,
+/// lines `line_height` apart. `plain` text is taken as is, without markup.
+fn styled(
+    text: &str,
+    body: &NSFont,
+    color: &NSColor,
+    line_height: f64,
+    plain: Option<&str>,
+) -> Retained<NSMutableAttributedString> {
     let out = NSMutableAttributedString::new();
-    let body = NSFont::systemFontOfSize(size);
-    for span in spans(text) {
+    let size = body.pointSize();
+    let para = NSMutableParagraphStyle::new();
+    para.setLineHeightMultiple(line_height);
+    let pieces = match plain {
+        Some(p) => vec![Span { text: p.to_string(), ..Span::default() }],
+        None => spans(text),
+    };
+    for span in pieces {
         let font = if span.code {
             NSFont::monospacedSystemFontOfSize_weight(size - 1.0, unsafe { NSFontWeightRegular })
         } else {
@@ -373,10 +405,10 @@ fn styled(text: &str, size: f64, color: &NSColor) -> Retained<NSMutableAttribute
                 traits |= NSFontDescriptorSymbolicTraits::TraitItalic;
             }
             let desc = body.fontDescriptor().fontDescriptorWithSymbolicTraits(traits);
-            NSFont::fontWithDescriptor_size(&desc, size).unwrap_or_else(|| body.clone())
+            NSFont::fontWithDescriptor_size(&desc, size).unwrap_or_else(|| objc2::Message::retain(body))
         };
-        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-        let values: [&AnyObject; 2] = [&font, color];
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
+        let values: [&AnyObject; 3] = [&font, color, &para];
         let attrs = NSDictionary::from_slices(&keys, &values);
         let piece = unsafe {
             NSAttributedString::initWithString_attributes(

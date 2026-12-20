@@ -167,6 +167,20 @@ pub enum Node {
     Quote { child: Box<Node> },
     /// One chat message, drawn the same way in every plugin (see [`chat`]).
     Message { from: Speaker, text: String },
+    /// One tool call in a chat, drawn the same in every plugin (see [`chat`]):
+    /// "● **Web Search** query", then "⎿ " and the result's first line; a
+    /// spinner while `running`.
+    Tool {
+        name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        error: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        running: bool,
+    },
     /// An activity spinner, with an optional label next to it.
     Spinner {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +205,9 @@ pub enum TextStyle {
     /// Smaller and dimmer.
     Secondary,
     Error,
+    /// Long-form reading: the system serif (New York), a little larger, with
+    /// roomier lines. Chat messages use it.
+    Reading,
 }
 
 impl TextStyle {

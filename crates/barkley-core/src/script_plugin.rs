@@ -261,6 +261,9 @@ fn convert_node(n: proto::Node, dir: &Path, plugin: &str) -> Node {
         }
         proto::Node::Quote { child } => Node::Quote { child: Box::new(convert_node(*child, dir, plugin)) },
         proto::Node::Message { from, text } => convert_node(proto::chat::expand(from, &text), dir, plugin),
+        proto::Node::Tool { name, detail, result, error, running } => {
+            convert_node(proto::chat::expand_tool(&name, &detail, result.as_deref(), error, running), dir, plugin)
+        }
         proto::Node::Spinner { label } => Node::Spinner { label },
         proto::Node::Divider => Node::Divider,
         proto::Node::Unknown => Node::Unknown,

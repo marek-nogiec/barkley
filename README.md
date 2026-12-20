@@ -308,11 +308,12 @@ A `list` that is the whole `below` region is the selectable result list.
 |---|---|
 | `list` | `items`: rows, as above. |
 | `column` | `children`, stacked top to bottom, `gap` points apart (default 12). |
-| `text` | `text`; `style` `body` / `secondary` / `error`; `align` `leading` / `trailing`; `markdown: true` renders `**bold**`, `*italic*` and `` `code` ``. |
+| `text` | `text`; `style` `body` / `secondary` / `error` / `reading` (the serif New York, larger, roomy lines; chat messages use it); `align` `leading` / `trailing`; `markdown: true` renders `**bold**`, `*italic*` and `` `code` ``. |
 | `code` | `text` in a monospaced, tinted box (e.g. a snippet). |
 | `bubble` | A tinted rounded box around `child`, at most ¾ wide; `align` as for text. |
 | `quote` | `child` with an accent bar on its left. |
 | `message` | One chat message, drawn the same in every plugin: `from` `user` (a bubble on the right; leading `> ` lines show as a quote) or `assistant` (selectable paragraphs and fenced code blocks); `text`. |
+| `tool` | One tool call in a chat, drawn the same in every plugin: `name`, `detail` (e.g. the command or query), `result` (its first line shows under it), `error`, `running` (a spinner instead). |
 | `spinner` | Activity indicator with an optional `label`. |
 | `divider` | A hairline. |
 
