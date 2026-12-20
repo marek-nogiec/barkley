@@ -305,6 +305,9 @@ impl Controller {
             if self.ivars().pin.borrow().is_some() || !self.try_pin(&format!("{} ", text.trim())) {
                 return false;
             }
+        } else if cmd == sel!(moveLeft:) && scoped && self.ui().field.stringValue().length() == 0 {
+            // ← on an empty input: out of the chat, back to the plugin's list.
+            self.leave_scope();
         } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
             // ⌫ on an empty input steps out: quote → queued text back into the
             // input → scope → plugin list → no pin.
