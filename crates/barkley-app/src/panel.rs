@@ -655,6 +655,14 @@ impl PanelUi {
         self.fit_field(false);
     }
 
+    /// Whether `p` (screen coordinates) is on the glass.
+    pub fn contains_screen_point(&self, p: NSPoint) -> bool {
+        let origin = self.panel.frame().origin;
+        let g = self.glass.frame();
+        let (x, y) = (p.x - origin.x - g.origin.x, p.y - origin.y - g.origin.y);
+        self.panel.isVisible() && (0.0..=g.size.width).contains(&x) && (0.0..=g.size.height).contains(&y)
+    }
+
     /// The line under the input, or none.
     pub fn set_footer(&self, text: Option<&str>) {
         let text = text.filter(|t| !t.is_empty());

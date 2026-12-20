@@ -118,7 +118,7 @@ define_class!(
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
-            self.hide();
+            self.focus_lost();
         }
     }
 
@@ -573,6 +573,35 @@ impl Controller {
 
     /// Files dropped on the panel: attached to the next message, in a chat
     /// only (elsewhere there's nothing to send them with).
+    /// Another app took focus. If that was a click that may become a drag
+    /// (a file from Finder), wait for the button to come up: over the panel
+    /// it's a drop, so stay; anywhere else, hide as usual.
+    fn focus_lost(&self) {
+        if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
+            return self.hide();
+        }
+        let block = block2::RcBlock::new(|timer: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0 {
+                return;
+            }
+            unsafe { timer.as_ref().invalidate() };
+            with(|c| {
+                let ui = c.ui();
+                if ui.panel.isKeyWindow() {
+                    return; // you clicked back into the panel
+                }
+                if ui.contains_screen_point(objc2_app_kit::NSEvent::mouseLocation()) {
+                    // A drop (or a click) on the panel: take focus back for typing.
+                    ui.panel.makeKeyAndOrderFront(None);
+                    ui.panel.makeFirstResponder(Some(&ui.field));
+                } else {
+                    c.hide();
+                }
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block) };
+    }
+
     fn drop_files(&self, paths: Vec<String>) -> bool {
         if self.ivars().scope.borrow().is_none() || paths.is_empty() {
             return false;
