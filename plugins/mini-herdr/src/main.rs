@@ -124,6 +124,9 @@ struct Chat {
     /// Herdr's title for the pane: the name you gave it, else the terminal title.
     terminal_title: Option<String>,
     session: Option<Session>,
+    /// While working: what Claude is doing, as Herdr reports it (the running
+    /// tool's description), e.g. "Run the tests".
+    step: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +202,13 @@ fn chats(ls: &Value, layout: &AppLayout, get: impl Fn(&str) -> Option<Value>) ->
                 status: t["status"].as_str().unwrap_or("idle").to_string(),
                 terminal_title: title,
                 session: pid.and_then(session),
+                step: details
+                    .as_ref()
+                    .filter(|d| d["status"]["state"] == "working")
+                    .and_then(|d| d["status"]["msg"].as_str())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string),
                 terminal,
             };
             Some((rank, i, chat))
@@ -225,8 +235,11 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
         .map(|(c, t)| {
             // Without a reply yet, the terminal tells same-titled chats apart.
             let reply = t.last_reply();
-            let subtitle =
-                if reply.is_empty() { format!("{} · {}", capitalized(&c.status), c.terminal) } else { reply };
+            let subtitle = match (&c.step, reply.is_empty()) {
+                (Some(step), _) => step.clone(),
+                (None, true) => format!("{} · {}", capitalized(&c.status), c.terminal),
+                (None, false) => reply,
+            };
             let item = Item::new(c.title(&t))
                 .subtitle(subtitle)
                 .symbol(ICON)
@@ -320,7 +333,11 @@ impl Chat {
                 nodes.push(Node::code(screen.trim_end()).selectable());
             }
         } else if working {
-            nodes.push(Node::spinner(Some("Working…")));
+            nodes.push(Node::spinner(Some(self.step.as_deref().unwrap_or("Working…"))));
+            // Claude's own spinner line: how long, how many tokens.
+            if let Some(line) = read_screen(&self.terminal, 0).ok().as_deref().and_then(spinner_line) {
+                nodes.push(Node::styled(line, TextStyle::Secondary));
+            }
         }
         nodes.extend(queue.iter().map(|t| chat::queued(t)));
         if let Some(e) = error {
@@ -475,6 +492,18 @@ impl Menu {
         args.push("enter");
         hc(&args).map(|_| ())
     }
+}
+
+/// Claude Code's spinner line on `screen`, e.g. "Channeling… (11s · ↓ 925 tokens)".
+fn spinner_line(screen: &str) -> Option<String> {
+    screen.lines().rev().find_map(|l| {
+        let l = l.trim();
+        let mut chars = l.chars();
+        let glyph = chars.next()?;
+        let rest = chars.as_str();
+        ("·✢✳✶✻✽*".contains(glyph) && rest.starts_with(' ') && rest.contains('…'))
+            .then(|| rest.trim_end_matches(|c: char| c.is_whitespace() || c == '│').trim().to_string())
+    })
 }
 
 /// `❯ 2. Yes, and don't ask again` → (2, true, "Yes, and don't ask again").
@@ -675,6 +704,7 @@ mod tests {
             status: status.into(),
             terminal_title: title.map(str::to_string),
             session: None,
+            step: None,
         }
     }
 
@@ -700,6 +730,24 @@ mod tests {
         let got = chats(&ls(), &layout, get);
         let titles: Vec<_> = got.iter().map(|c| (c.terminal.as_str(), c.terminal_title.as_deref())).collect();
         assert_eq!(titles, [("t1", Some("Inbox triage")), ("t2", None)]);
+    }
+
+    #[test]
+    fn working_chat_shows_its_step() {
+        let get = |_: &str| Some(json!({"status": {"state": "working", "msg": "Run the tests"}}));
+        let got = chats(&ls(), &AppLayout::default(), get);
+        assert_eq!(got[0].step.as_deref(), Some("Run the tests"));
+        let row = &list(&got[..1], "")[0];
+        assert_eq!(row.subtitle, "Run the tests");
+        let idle = |_: &str| Some(json!({"status": {"state": "idle", "msg": "old step"}}));
+        assert_eq!(chats(&ls(), &AppLayout::default(), idle)[0].step, None);
+    }
+
+    #[test]
+    fn spinner_line_is_found_on_screen() {
+        let screen = "⏺ Done.\n\n· Channeling… (11s · ↓ 925 tokens)      │\n  ⎿ Tip: use /plan\n────\n❯ \n";
+        assert_eq!(spinner_line(screen).as_deref(), Some("Channeling… (11s · ↓ 925 tokens)"));
+        assert_eq!(spinner_line("❯ hello…\n• a list item"), None);
     }
 
     #[test]
