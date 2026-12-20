@@ -1,8 +1,5 @@
-//! Barkley plugin: bookmarks. `g kl` opens the URL saved under the alias `kl`.
-//!
-//! Shares the `g` keyword with Web Search, so both run: a matching bookmark ranks above
-//! the "Search Google for …" row, and a query that isn't an alias just searches.
-//! Bookmarks are read from a TOML file on every query, so edits apply immediately.
+//! Barkley plugin: bookmarks. `b kl` opens the URL saved under the alias `kl`;
+//! `b` alone lists them all. Bookmarks are read from a TOML file on every query, so edits apply immediately.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,7 +8,7 @@ use barkley_plugin::Item;
 use serde::Deserialize;
 
 /// Written when the file doesn't exist yet.
-const TEMPLATE: &str = r#"# Barkley bookmarks: type `g <alias>` and press Return to open the URL.
+const TEMPLATE: &str = r#"# Barkley bookmarks: type `b <alias>` and press Return to open the URL.
 # Saved changes apply on the next query, no restart needed.
 #
 # alias = "url"
@@ -21,7 +18,7 @@ const TEMPLATE: &str = r#"# Barkley bookmarks: type `g <alias>` and press Return
 # panel = { url = "https://example.com/panel/app", title = "Example panel" }
 "#;
 
-// Above Web Search's row (score 1), so Return opens the bookmark.
+// Exact alias first, then prefix, then title/URL matches.
 const EXACT: u32 = 30;
 const PREFIX: u32 = 20;
 const CONTAINS: u32 = 10;
@@ -108,7 +105,7 @@ fn items(query: &str, loaded: Result<Vec<Bookmark>, String>, path: &Path) -> Vec
     };
 
     let q = query.trim().to_lowercase();
-    // Bare `g`: the edit row first (so it survives the 9-row cap), then every bookmark.
+    // Bare `b`: the edit row first (so it survives the 9-row cap), then every bookmark.
     if q.is_empty() {
         let mut out = vec![edit_item(path).score(EXACT)];
         out.extend(bookmarks.iter().map(|b| b.item(PREFIX)));

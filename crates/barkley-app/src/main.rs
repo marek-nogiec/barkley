@@ -2,12 +2,14 @@
 
 mod actions;
 mod anim;
+mod attach;
 mod bridge;
 mod controller;
 mod edit_menu;
 mod hotkey;
 mod login_item;
 mod panel;
+mod render;
 mod status_item;
 
 use objc2::MainThreadMarker;

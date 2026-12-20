@@ -4,9 +4,10 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use barkley_core::{Dispatcher, Item, Settings};
+use barkley_core::{Action, Dispatcher, Event, Item, Settings, View};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -20,6 +21,7 @@ use objc2_foundation::{
     NSNotificationSuspensionBehavior, NSString,
 };
 
+use crate::bridge::Source;
 use crate::hotkey::Hotkeys;
 use crate::panel::{self, Accessory, PanelUi, RowView};
 use crate::{actions, bridge, login_item, status_item};
@@ -32,7 +34,13 @@ pub struct Ivars {
     dispatcher: RefCell<Arc<Dispatcher>>,
     /// Config / plugin load problems, shown as rows while the query is empty.
     problems: RefCell<Vec<Item>>,
+    /// The selectable rows of `view`.
     items: RefCell<Vec<Item>>,
+    /// What's on screen.
+    view: RefCell<View>,
+    /// When you picked an answer in a chat: the input stays locked and the
+    /// pick marked until its reply arrives, and at least `CHOSEN_MIN`.
+    answering: Cell<Option<Instant>>,
     /// Logical visibility; the window stays on screen while it fades out.
     shown: Cell<bool>,
     /// Bumped on every show/hide so a stale fade-out can't close a reopened panel.
@@ -40,7 +48,32 @@ pub struct Ivars {
     /// Row whose cell currently shows the ↩ accessory.
     selected: Cell<Option<usize>>,
     command_held: Cell<bool>,
+    /// Set while the input belongs to a plugin (after an `Action::Enter`).
+    scope: RefCell<Option<Scope>>,
+    /// What the next reply quotes (⌘R on a block); shown as a card above the input.
+    quote: RefCell<Option<String>>,
+    /// Set while the input is pinned to a plugin; a scope is always inside a pin.
+    pin: RefCell<Option<Pin>>,
+    /// Files dropped on the input (absolute paths), sent with the next submit.
+    files: RefCell<Vec<String>>,
+    /// Bumped on every request; answers and refreshes for older tokens are dropped.
+    token: Arc<AtomicU64>,
 }
+
+/// The keyword the input is pinned to (shown as a pill): text goes to its
+/// plugin without the prefix until ⌫ on an empty input removes it.
+struct Pin {
+    keyword: String,
+    label: String,
+}
+
+/// Whose input it is: plugin id and the scope it chose.
+struct Scope {
+    plugin: String,
+    id: String,
+}
+
+const PLACEHOLDER: &str = "Woof?";
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements; no Drop impl.
@@ -55,6 +88,7 @@ define_class!(
     unsafe impl NSApplicationDelegate for Controller {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _n: &NSNotification) {
+            std::thread::spawn(crate::attach::clean_up_drops);
             let mtm = self.mtm();
             let _ = self.ivars().ui.set(PanelUi::build(mtm, self));
             let _ = self.ivars().status.set(status_item::install(mtm, self));
@@ -88,19 +122,24 @@ define_class!(
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
-            self.hide();
+            self.focus_lost();
         }
     }
 
     unsafe impl NSControlTextEditingDelegate for Controller {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _n: &NSNotification) {
+            if self.pick_by_number() {
+                return;
+            }
+            self.select_block(None);
+            self.ui().fit_field(true);
             self.query_changed();
         }
 
         #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn do_command(&self, _control: &NSControl, _tv: &NSTextView, cmd: Sel) -> bool {
-            self.handle_command(cmd)
+        fn do_command(&self, _control: &NSControl, tv: &NSTextView, cmd: Sel) -> bool {
+            self.handle_command(cmd, tv)
         }
     }
 
@@ -119,6 +158,11 @@ define_class!(
             self.cell_for_row(table, row as usize)
         }
 
+        #[unsafe(method(tableView:heightOfRow:))]
+        fn height_of_row(&self, _table: &NSTableView, row: NSInteger) -> f64 {
+            panel::row_height(&self.ivars().items.borrow(), row as usize)
+        }
+
         #[unsafe(method_id(tableView:rowViewForRow:))]
         fn row_view(&self, _table: &NSTableView, _row: NSInteger) -> Option<Retained<NSTableRowView>> {
             Some(Retained::into_super(RowView::new(self.mtm())))
@@ -126,6 +170,18 @@ define_class!(
     }
 
     impl Controller {
+        #[unsafe(method(scrollToBottom:))]
+        fn scroll_to_bottom_clicked(&self, _sender: Option<&AnyObject>) {
+            self.ui().scroll_above_to_bottom();
+        }
+
+        #[unsafe(method(aboveScrolled:))]
+        fn above_scrolled(&self, _n: &NSNotification) {
+            if let Some(ui) = self.ivars().ui.get() {
+                ui.update_to_bottom();
+            }
+        }
+
         #[unsafe(method(rowClicked:))]
         fn row_clicked(&self, _sender: Option<&AnyObject>) {
             let row = self.ui().table.clickedRow();
@@ -187,10 +243,17 @@ impl Controller {
             dispatcher: RefCell::new(Arc::new(Dispatcher::default())),
             problems: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
+            view: RefCell::new(View::default()),
             shown: Cell::new(false),
             visibility: Cell::new(0),
             selected: Cell::new(None),
             command_held: Cell::new(false),
+            scope: RefCell::new(None),
+            pin: RefCell::new(None),
+            files: RefCell::new(Vec::new()),
+            answering: Cell::new(None),
+            quote: RefCell::new(None),
+            token: Arc::new(AtomicU64::new(0)),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.reload();
@@ -215,27 +278,461 @@ impl Controller {
             .map(|e| Item::error("Config error (using defaults)", e))
             .chain(plugin_errs.into_iter().map(|e| Item::error("Plugin failed to load", e)))
             .collect();
+        crate::render::set_chat_style(settings.chat.clone());
         *self.ivars().settings.borrow_mut() = settings;
         *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
         *self.ivars().problems.borrow_mut() = problems;
-        if self.ivars().ui.get().is_some() {
+        self.reset_chat();
+        self.ivars().pin.borrow_mut().take();
+        if let Some(ui) = self.ivars().ui.get() {
+            ui.set_pill(None);
             self.query_changed();
         }
     }
 
     /// Keyboard commands from the query field's editor.
-    fn handle_command(&self, cmd: Sel) -> bool {
-        if cmd == sel!(moveUp:) {
+    fn handle_command(&self, cmd: Sel, tv: &NSTextView) -> bool {
+        let scoped = self.ivars().scope.borrow().is_some();
+        let rows = !self.ivars().items.borrow().is_empty();
+        let multiline = self.ui().field.stringValue().to_string().contains('\n');
+        if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
+            return false; // move the caret between lines
+        }
+        if (cmd == sel!(insertTab:) || cmd == sel!(moveRight:)) && scoped && self.take_suggestion() {
+            // Tab or → on an empty input: the suggested message, to edit or send.
+        } else if let Some(key) = key_name(cmd).filter(|k| self.view_wants_key(k)) {
+            self.send_key(key);
+        } else if cmd == sel!(moveRight:) && !scoped && self.caret_at_end() && self.selected_enters() {
+            // → on a row that opens something (a chat): open it, like Enter.
+            self.run_selected();
+        } else if cmd == sel!(moveUp:) && self.can_recall() {
+            self.recall();
+        } else if cmd == sel!(moveUp:) && !rows && self.ui().block_count() > 0 {
+            self.move_block(-1);
+        } else if cmd == sel!(moveDown:) && !rows && self.ui().selected_block().is_some() {
+            self.move_block(1);
+        } else if cmd == sel!(moveUp:) {
             self.move_selection(-1);
         } else if cmd == sel!(moveDown:) {
             self.move_selection(1);
+        } else if cmd == sel!(insertNewline:) && shift_held() {
+            // Shift-Enter adds a line, like ⌥-Enter (insertNewlineIgnoringFieldEditor:).
+            // SAFETY: a standard responder action on the field editor; the sender may be nil.
+            unsafe { objc2_app_kit::NSStandardKeyBindingResponding::insertNewlineIgnoringFieldEditor(tv, None) };
+        } else if cmd == sel!(cancelOperation:) && self.ui().selected_block().is_some() {
+            self.select_block(None);
         } else if cmd == sel!(insertNewline:) {
-            self.run_selected();
+            // Outside a chat, the selected row runs. In a chat, typed text (or
+            // attached files) is sent, even with a row hovered; a row runs only
+            // from an empty input.
+            let typed =
+                !self.ui().field.stringValue().to_string().trim().is_empty() || !self.ivars().files.borrow().is_empty();
+            if !scoped || (!typed && self.ui().table.selectedRow() >= 0) {
+                self.run_selected();
+            } else {
+                self.submit();
+            }
         } else if cmd == sel!(cancelOperation:) {
             self.hide();
+        } else if cmd == sel!(insertTab:) {
+            // `c` + Tab pins like `c ` does.
+            let text = self.ui().field.stringValue().to_string();
+            if self.ivars().pin.borrow().is_some() || !self.try_pin(&format!("{} ", text.trim())) {
+                return false;
+            }
+        } else if cmd == sel!(moveLeft:) && scoped && self.ui().field.stringValue().length() == 0 {
+            // ← on an empty input: out of the chat, back to the plugin's list.
+            self.leave_scope();
+        } else if cmd == sel!(moveLeft:)
+            && self.ivars().pin.borrow().is_some()
+            && self.ui().field.stringValue().length() == 0
+        {
+            // …and from the plugin's list out to plain search.
+            self.set_pin(None);
+            self.query_changed();
+        } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
+            // ⌫ on an empty input steps out: quote → queued text back into the
+            // input → scope → plugin list → no pin.
+            if self.ivars().quote.borrow().is_some() {
+                self.set_quote(None);
+            } else if self.can_recall() {
+                self.recall();
+            } else if scoped {
+                self.leave_scope();
+            } else if self.ivars().pin.borrow().is_some() {
+                self.set_pin(None);
+                self.query_changed();
+            } else {
+                return false;
+            }
         } else {
             return false;
         }
+        true
+    }
+
+    /// Replace the input's text, resizing the bar to fit.
+    fn clear_input(&self) -> bool {
+        if self.ui().field.stringValue().length() == 0 {
+            return false;
+        }
+        self.set_field("");
+        self.query_changed();
+        true
+    }
+
+    fn set_field(&self, text: &str) {
+        let ui = self.ui();
+        ui.field.setStringValue(&NSString::from_str(text));
+        ui.fit_field(self.ivars().shown.get());
+    }
+
+    /// ↑/↓ through the view's selectable blocks; ↓ past the last one goes back to the input.
+    fn move_block(&self, delta: isize) {
+        let ui = self.ui();
+        let n = ui.block_count();
+        let next = match (ui.selected_block(), delta < 0) {
+            (None, true) => n.checked_sub(1),
+            (None, false) => None,
+            (Some(i), true) => Some(i.saturating_sub(1)),
+            (Some(i), false) => (i + 1 < n).then_some(i + 1),
+        };
+        self.select_block(next);
+    }
+
+    /// Highlight a block; while one is, the placeholder lists what it can do.
+    fn select_block(&self, i: Option<usize>) {
+        let ui = self.ui();
+        if i.is_none() && ui.selected_block().is_none() {
+            return;
+        }
+        ui.select_block(i);
+        let placeholder = self.ivars().view.borrow().placeholder.clone();
+        let placeholder = placeholder.as_deref().unwrap_or(PLACEHOLDER);
+        ui.set_placeholder(if i.is_some() { "⌘C copy · ⌘R reply quoting it · Esc back" } else { placeholder });
+    }
+
+    /// ⌘C with a block selected: copy its text. False = not handled.
+    pub fn copy_block(&self) -> bool {
+        let ui = self.ui();
+        let Some(text) = ui.selected_block().and_then(|i| ui.block_text(i)) else { return false };
+        actions::copy(&text);
+        ui.set_placeholder("Copied");
+        true
+    }
+
+    /// ⌘R with a block selected: quote it in the next reply (a card above the input).
+    /// Only in a scope, where Enter sends to the plugin.
+    pub fn quote_block(&self) -> bool {
+        let ui = self.ui();
+        let Some(text) = ui.selected_block().and_then(|i| ui.block_text(i)) else { return false };
+        if self.ivars().scope.borrow().is_none() {
+            return false;
+        }
+        self.select_block(None);
+        self.set_quote(Some(text));
+        true
+    }
+
+    /// Set or clear what the next reply quotes; the card shows a short preview.
+    fn set_quote(&self, quote: Option<String>) {
+        if quote.is_none() && self.ivars().quote.borrow().is_none() {
+            return;
+        }
+        let preview = quote.as_deref().map(quote_preview);
+        self.ui().set_quote(self.mtm(), preview.as_deref(), self.ivars().shown.get());
+        *self.ivars().quote.borrow_mut() = quote;
+    }
+
+    /// Ask for a view off the main thread; anything older is dropped.
+    fn request(&self, source: Source) {
+        let token = self.ivars().token.fetch_add(1, Ordering::SeqCst) + 1;
+        let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
+        bridge::view(dispatcher, source, Arc::clone(&self.ivars().token), token, std::time::Duration::ZERO);
+    }
+
+    /// Hand the input to plugin `plugin` under `scope`, optionally submitting `submit`.
+    fn enter(&self, plugin: String, scope: String, submit: Option<String>) {
+        self.set_field("");
+        self.set_quote(None);
+        if self.ivars().pin.borrow().is_none()
+            && let Some(p) = self.ivars().dispatcher.borrow().plugin(&plugin)
+        {
+            self.set_pin(Some(Pin { keyword: p.keyword().unwrap_or("").to_string(), label: p.name().to_string() }));
+        }
+        *self.ivars().scope.borrow_mut() = Some(Scope { plugin: plugin.clone(), id: scope.clone() });
+        // The list's selection doesn't carry into the chat (Enter would rerun it).
+        unsafe { self.ui().table.deselectAll(None) };
+        self.ivars().selected.set(None);
+        self.ui().set_chat_input(true);
+        let (event, text) = match submit {
+            Some(text) => (Event::Submit, text),
+            None => (Event::Query, String::new()),
+        };
+        self.request(Source::Scoped { plugin, scope, event, text, files: Vec::new(), key: None });
+    }
+
+    /// Enter in a scope: send the field's text to its plugin.
+    fn submit(&self) {
+        let ui = self.ui();
+        let mut text = ui.field.stringValue().to_string();
+        if text.trim().is_empty() && self.ivars().files.borrow().is_empty() {
+            return;
+        }
+        let Some((plugin, scope)) = self.scope_ids() else { return };
+        // The plugin gets the quote as `> ` lines above the reply.
+        if let Some(q) = self.ivars().quote.borrow().as_deref() {
+            let quoted: String = q.trim_end().lines().map(|l| format!("> {l}\n")).collect();
+            text = format!("{quoted}\n{text}");
+        }
+        self.set_quote(None);
+        self.set_field("");
+        let files = std::mem::take(&mut *self.ivars().files.borrow_mut());
+        self.files_changed();
+        self.request(Source::Scoped { plugin, scope, event: Event::Submit, text, files, key: None });
+    }
+
+    /// ↑ takes queued text back: the view offers it, the input is empty and
+    /// no block is selected.
+    fn can_recall(&self) -> bool {
+        self.ivars().scope.borrow().is_some()
+            && self.ivars().view.borrow().recall
+            && self.ui().field.stringValue().to_string().is_empty()
+            && self.ui().selected_block().is_none()
+    }
+
+    /// Ask the plugin for its last queued text; its answer puts it in the input.
+    /// Put the view's suggestion in the empty input. False: nothing to take.
+    fn take_suggestion(&self) -> bool {
+        if self.ui().field.stringValue().length() > 0 {
+            return false;
+        }
+        let Some(text) = self.ivars().view.borrow().suggestion.clone() else { return false };
+        self.set_field(&text);
+        self.focus_field_at_end();
+        true
+    }
+
+    fn view_wants_key(&self, key: &str) -> bool {
+        self.ivars().scope.borrow().is_some() && self.ivars().view.borrow().keys.iter().any(|k| k == key)
+    }
+
+    /// One of the view's `keys`: the plugin handles it.
+    fn send_key(&self, key: &str) {
+        let Some((plugin, scope)) = self.scope_ids() else { return };
+        let text = self.ui().field.stringValue().to_string();
+        let key = Some(key.to_string());
+        self.request(Source::Scoped { plugin, scope, event: Event::Key, text, files: Vec::new(), key });
+    }
+
+    /// The caret is after the last character (nothing selected).
+    fn caret_at_end(&self) -> bool {
+        let ui = self.ui();
+        let len = ui.field.stringValue().length();
+        ui.field.currentEditor().is_none_or(|e| {
+            let r = e.selectedRange();
+            r.length == 0 && r.location == len
+        })
+    }
+
+    fn selected_enters(&self) -> bool {
+        let row = self.ui().table.selectedRow();
+        row >= 0
+            && self.ivars().items.borrow().get(row as usize).is_some_and(|i| matches!(i.action, Action::Enter { .. }))
+    }
+
+    fn recall(&self) {
+        let Some((plugin, scope)) = self.scope_ids() else { return };
+        self.request(Source::Scoped {
+            plugin,
+            scope,
+            event: Event::Recall,
+            text: String::new(),
+            files: Vec::new(),
+            key: None,
+        });
+    }
+
+    fn scope_ids(&self) -> Option<(String, String)> {
+        self.ivars().scope.borrow().as_ref().map(|s| (s.plugin.clone(), s.id.clone()))
+    }
+
+    /// An answer row in a chat: checkmark it, lock the input until the reply.
+    fn mark_chosen(&self, row: usize) {
+        if let Some(item) = self.ivars().items.borrow_mut().get_mut(row) {
+            item.icon = Some(barkley_core::Icon::Symbol("checkmark.circle.fill".into()));
+            item.tag = Some("Chosen".into());
+        }
+        self.ivars().answering.set(Some(Instant::now()));
+        let ui = self.ui();
+        ui.table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row), false);
+        self.refresh_rows(&[row]);
+        ui.field.setEditable(false);
+    }
+
+    /// A view for request `token` arrived.
+    pub fn view_ready(&self, token: u64, source: Source, view: View) {
+        if self.ivars().token.load(Ordering::SeqCst) != token {
+            return;
+        }
+        if let Some(at) = self.ivars().answering.get() {
+            let left = CHOSEN_MIN.saturating_sub(at.elapsed());
+            if !left.is_zero() {
+                // Keep the pick marked a moment, so you see what was sent.
+                let held = RefCell::new(Some((source, view)));
+                let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                    if let Some((source, view)) = held.borrow_mut().take() {
+                        with(|c| c.view_ready(token, source, view));
+                    }
+                });
+                unsafe {
+                    objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                        left.as_secs_f64(),
+                        false,
+                        &block,
+                    )
+                };
+                return;
+            }
+            self.ivars().answering.set(None);
+            self.ui().field.setEditable(true);
+            self.focus_field_at_end();
+        }
+        if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scope.borrow_mut().as_mut()) {
+            scope.id = new.clone();
+        }
+        let refresh = bridge::refresh_delay(&view).filter(|_| self.ivars().shown.get());
+        self.set_view(view);
+        if let Some(delay) = refresh {
+            // Same token: any newer request cancels the refresh.
+            let source = match (source.refresh(), self.scope_ids()) {
+                (Source::Scoped { event, text, files, key, .. }, Some((plugin, scope))) => {
+                    Source::Scoped { plugin, scope, event, text, files, key }
+                }
+                (other, _) => other,
+            };
+            let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
+            bridge::view(dispatcher, source, Arc::clone(&self.ivars().token), token, delay);
+        }
+    }
+
+    /// Out of the scope, back to the pinned plugin's list (or to plain search
+    /// if the plugin has no keyword to pin).
+    fn leave_scope(&self) {
+        if !self.reset_chat() {
+            return;
+        }
+        if self.ivars().pin.borrow().as_ref().is_some_and(|p| p.keyword.is_empty()) {
+            self.set_pin(None);
+        }
+        self.set_field("");
+        self.query_changed();
+    }
+
+    /// Out of any chat, dropping what belongs to it: the scope, chat input
+    /// style, quote, attached files and a pending answer. False: wasn't in one.
+    fn reset_chat(&self) -> bool {
+        let was = self.ivars().scope.borrow_mut().take().is_some();
+        self.set_quote(None);
+        if !self.ivars().files.borrow().is_empty() {
+            self.ivars().files.borrow_mut().clear();
+            self.files_changed();
+        }
+        if let Some(ui) = self.ivars().ui.get() {
+            ui.set_chat_input(false);
+            if self.ivars().answering.take().is_some() {
+                ui.field.setEditable(true);
+            }
+        }
+        was
+    }
+
+    /// Another app took focus. If that was a click that may become a drag
+    /// (a file from Finder), wait for the button to come up: over the panel
+    /// it's a drop, so stay; anywhere else, hide as usual.
+    fn focus_lost(&self) {
+        if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 == 0 {
+            return self.hide();
+        }
+        let block = block2::RcBlock::new(|timer: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            if objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0 {
+                return;
+            }
+            unsafe { timer.as_ref().invalidate() };
+            with(|c| {
+                let ui = c.ui();
+                if ui.panel.isKeyWindow() {
+                    return; // you clicked back into the panel
+                }
+                if ui.contains_screen_point(objc2_app_kit::NSEvent::mouseLocation()) {
+                    // A drop (or a click) on the panel: take focus back for typing.
+                    ui.panel.makeKeyAndOrderFront(None);
+                    c.focus_field_at_end();
+                } else {
+                    c.hide();
+                }
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block) };
+    }
+
+    /// Files dropped on the panel: attached to the next message, in a chat
+    /// only (elsewhere there's nothing to send them with).
+    fn drop_files(&self, paths: Vec<String>) -> bool {
+        if self.ivars().scope.borrow().is_none() || paths.is_empty() {
+            return false;
+        }
+        {
+            let mut files = self.ivars().files.borrow_mut();
+            for p in paths {
+                if !files.contains(&p) {
+                    files.push(p);
+                }
+            }
+        }
+        self.files_changed();
+        self.focus_field_at_end();
+        true
+    }
+
+    /// Focus the input with the caret after its text (focusing selects it all).
+    fn focus_field_at_end(&self) {
+        let ui = self.ui();
+        ui.panel.makeFirstResponder(Some(&ui.field));
+        if let Some(editor) = ui.field.currentEditor() {
+            editor.setSelectedRange(objc2_foundation::NSRange::new(ui.field.stringValue().length(), 0));
+        }
+    }
+
+    fn remove_file(&self, index: usize) {
+        let removed = {
+            let mut files = self.ivars().files.borrow_mut();
+            (index < files.len()).then(|| files.remove(index))
+        };
+        if removed.is_some() {
+            self.files_changed();
+        }
+    }
+
+    fn files_changed(&self) {
+        self.ui().set_files(self.mtm(), &self.ivars().files.borrow());
+    }
+
+    fn set_pin(&self, pin: Option<Pin>) {
+        self.ui().set_pill(pin.as_ref().map(|p| p.label.as_str()));
+        *self.ivars().pin.borrow_mut() = pin;
+    }
+
+    /// If `text` starts with a plugin keyword and a space, pin it and keep the rest.
+    fn try_pin(&self, text: &str) -> bool {
+        let q = barkley_core::Query::parse(text);
+        let Some(keyword) = q.keyword else { return false };
+        let Some(label) = self.ivars().dispatcher.borrow().by_keyword(&keyword).map(|p| p.name().to_string()) else {
+            return false;
+        };
+        let rest = text.trim_start()[keyword.len()..].trim_start().to_string();
+        self.set_pin(Some(Pin { keyword, label }));
+        self.set_field(&rest);
         true
     }
 
@@ -248,7 +745,7 @@ impl Controller {
         } else {
             Accessory::None
         };
-        let cell = panel::make_cell(self.mtm(), items.get(row)?, row, table.bounds().size.width, accessory);
+        let cell = panel::make_cell(self.mtm(), &items, row, table.bounds().size.width, accessory)?;
         Some(Retained::into_super(cell))
     }
 
@@ -297,7 +794,19 @@ impl Controller {
         if self.ivars().ui.get().is_none() {
             return; // Not finished launching yet.
         }
+        // A scope's plugin keeps working while hidden; reopening shows its list.
+        self.leave_scope();
         let ui = self.ui();
+        // An empty panel opens in the default plugin, if there is one.
+        // (Not in smoke runs: their query names the plugin itself.)
+        let smoke = std::env::var_os("BARKLEY_SMOKE").is_some();
+        if !smoke && self.ivars().pin.borrow().is_none() && ui.field.stringValue().length() == 0 {
+            let keyword = self.ivars().settings.borrow().default_plugin.clone();
+            let label = self.ivars().dispatcher.borrow().by_keyword(&keyword).map(|p| p.name().to_string());
+            if let Some(label) = label.filter(|_| !keyword.is_empty()) {
+                self.set_pin(Some(Pin { keyword, label }));
+            }
+        }
         let started = Instant::now();
         self.ivars().shown.set(true);
         self.ivars().visibility.set(self.ivars().visibility.get() + 1);
@@ -317,7 +826,11 @@ impl Controller {
         if !self.ivars().shown.replace(false) {
             return;
         }
+        if self.ivars().answering.take().is_some() {
+            ui.field.setEditable(true); // its reply may never come back here
+        }
         self.ivars().command_held.set(false);
+        self.ivars().token.fetch_add(1, Ordering::SeqCst); // stop refreshing
         let token = self.ivars().visibility.get() + 1;
         self.ivars().visibility.set(token);
         ui.dismiss(move || {
@@ -331,38 +844,63 @@ impl Controller {
 
     fn query_changed(&self) {
         let text = self.ui().field.stringValue().to_string();
-        let dispatcher = Arc::clone(&self.ivars().dispatcher.borrow());
+        if let Some((plugin, scope)) = self.scope_ids() {
+            return self.request(Source::Scoped {
+                plugin,
+                scope,
+                event: Event::Query,
+                text,
+                files: Vec::new(),
+                key: None,
+            });
+        }
+        if self.ivars().pin.borrow().is_none() && self.try_pin(&text) {
+            return self.query_changed();
+        }
+        let pinned = self.ivars().pin.borrow().as_ref().map(|p| p.keyword.clone());
+        if let Some(keyword) = pinned.filter(|k| !k.is_empty()) {
+            return self.request(Source::Search(format!("{keyword} {text}")));
+        }
         if text.trim().is_empty() {
-            dispatcher.next_generation(); // drop in-flight results
+            self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
             let problems = self.ivars().problems.borrow().clone();
-            self.set_items(problems);
+            self.set_view(View::list(problems));
             return;
         }
-        bridge::search(dispatcher, text);
+        self.request(Source::Search(text));
     }
 
-    /// Called on the main thread with results for `generation`.
-    pub fn results_ready(&self, dispatcher: &Arc<Dispatcher>, generation: u64, items: Vec<Item>) {
-        let current = Arc::ptr_eq(dispatcher, &self.ivars().dispatcher.borrow());
-        if current && dispatcher.is_current(generation) {
-            self.set_items(items);
-        }
-    }
-
-    fn set_items(&self, items: Vec<Item>) {
+    fn set_view(&self, view: View) {
         let ui = self.ui();
+        if let Some(text) = &view.input {
+            self.set_field(text);
+        }
+        let items = view.items().to_vec();
         let n = items.len();
         let was_empty = self.ivars().items.borrow().is_empty();
+        // A refresh with the same rows keeps the one you moved to.
+        let same_rows = {
+            let old = self.ivars().items.borrow();
+            old.len() == n && old.iter().zip(&items).all(|(a, b)| a.title == b.title)
+        };
+        let keep = self.ivars().selected.get().filter(|_| same_rows);
         *self.ivars().items.borrow_mut() = items;
         self.ivars().selected.set(None);
         ui.table.reloadData();
-        ui.fit_rows(n, self.ivars().shown.get());
-        if n > 0 {
+        let placeholder = view.suggestion.as_deref().or(view.placeholder.as_deref()).unwrap_or(PLACEHOLDER);
+        ui.set_placeholder(placeholder);
+        ui.set_footer(view.footer.as_deref());
+        ui.show_view(self.mtm(), &view, self.ivars().shown.get());
+        // In a scope, rows wait for the arrows, so Enter still submits.
+        if let Some(row) = keep {
+            self.select_row(row);
+        } else if n > 0 && self.ivars().scope.borrow().is_none() {
             self.select_row(0);
-            if was_empty && self.ivars().shown.get() {
-                ui.cascade_rows();
-            }
         }
+        if n > 0 && was_empty && self.ivars().shown.get() {
+            ui.cascade_rows();
+        }
+        *self.ivars().view.borrow_mut() = view;
     }
 
     fn select_row(&self, row: usize) {
@@ -383,6 +921,29 @@ impl Controller {
         self.select_row(next as usize);
     }
 
+    /// In a chat showing choices (rows), a digit typed into the empty input
+    /// picks that row, like clicking it. True: it did.
+    fn pick_by_number(&self) -> bool {
+        if self.ivars().scope.borrow().is_none() {
+            return false;
+        }
+        let text = self.ui().field.stringValue().to_string();
+        let Some(n) = text.parse::<usize>().ok().filter(|n| (1..=9).contains(n)) else { return false };
+        // Only rows that answer something; others leave the digit as typed text.
+        let answers = self
+            .ivars()
+            .items
+            .borrow()
+            .get(n - 1)
+            .is_some_and(|i| matches!(i.action, Action::Enter { submit: Some(_), .. }));
+        if !answers {
+            return false;
+        }
+        self.set_field("");
+        self.run_row(n - 1);
+        true
+    }
+
     fn run_selected(&self) {
         let row = self.ui().table.selectedRow();
         if row >= 0 {
@@ -392,7 +953,15 @@ impl Controller {
 
     pub fn run_row(&self, row: usize) {
         let Some(item) = self.ivars().items.borrow().get(row).cloned() else { return };
-        if item.action != barkley_core::Action::Nothing {
+        if self.ivars().answering.get().is_some() {
+            return; // one answer at a time
+        }
+        if self.ivars().scope.borrow().is_some() && matches!(item.action, Action::Enter { submit: Some(_), .. }) {
+            self.mark_chosen(row);
+        }
+        if let Action::Enter { plugin, scope, submit } = item.action {
+            self.enter(plugin, scope, submit);
+        } else if item.action != Action::Nothing {
             self.hide();
             let verb = crate::panel::verb(&item).unwrap_or("Run");
             actions::perform(&item.action, format!("{verb} {}", item.title));
@@ -401,11 +970,13 @@ impl Controller {
 
     /// A background action failed: reopen the panel with the reason.
     pub fn action_failed(&self, what: &str, detail: &str) {
+        self.reset_chat();
+        self.set_pin(None);
         if !self.ivars().shown.get() {
             self.show();
         }
-        self.ivars().dispatcher.borrow().next_generation(); // drop in-flight results
-        self.set_items(vec![Item::error(format!("{what} failed"), detail)]);
+        self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
+        self.set_view(View::error(format!("{what} failed"), detail));
     }
 
     /// ⌘A: select the whole query, wherever focus is.
@@ -438,7 +1009,7 @@ impl Controller {
     /// through the real UI path, logs what rendered, and exits.
     fn smoke_test(&self, query: String) {
         self.show();
-        self.ui().field.setStringValue(&objc2_foundation::NSString::from_str(&query));
+        self.set_field(&query);
         self.query_changed();
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
@@ -455,8 +1026,13 @@ impl Controller {
                     f.size.width,
                     f.size.height
                 );
+                let pill = c.ivars().pin.borrow().as_ref().map(|p| p.label.clone());
+                eprintln!("smoke: pill={pill:?} field={:?}", ui.field.stringValue().to_string());
                 for it in c.ivars().items.borrow().iter() {
                     eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.icon, it.action);
+                }
+                if let Ok(secs) = std::env::var("BARKLEY_SMOKE_ENTER") {
+                    return c.smoke_enter(secs.parse().unwrap_or(10.0));
                 }
                 c.move_selection(1);
                 eprintln!("smoke: after down, selected={}", ui.table.selectedRow());
@@ -474,6 +1050,181 @@ impl Controller {
             });
         });
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, false, &block) };
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Controller {
+    /// Debug-only: with `BARKLEY_SMOKE_ENTER=<seconds>`, run the first row if
+    /// it enters a scope, wait, then log the view (and snapshot) and exit.
+    fn smoke_enter(&self, secs: f64) {
+        let first = self.ivars().items.borrow().first().cloned();
+        if !matches!(first.map(|i| i.action), Some(Action::Enter { .. })) {
+            eprintln!("smoke: first row doesn't enter a scope");
+            std::process::exit(1);
+        }
+        self.run_row(0);
+        // `BARKLEY_SMOKE_FILES=a,b`: attach these as if dropped; `BARKLEY_SMOKE_TEXT`: type this.
+        if let Ok(files) = std::env::var("BARKLEY_SMOKE_FILES") {
+            self.drop_files(files.split(',').map(str::to_string).collect());
+        }
+        if let Ok(text) = std::env::var("BARKLEY_SMOKE_TEXT") {
+            self.set_field(&text);
+            self.ui().fit_field(false);
+        }
+        let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            with(|c| {
+                let ui = c.ui();
+                let f = ui.panel.frame();
+                let scope = c.scope_ids().map(|(p, s)| format!("{p}/{s}"));
+                eprintln!(
+                    "smoke: scope={scope:?} window=({:.0},{:.0} {:.0}x{:.0})",
+                    f.origin.x, f.origin.y, f.size.width, f.size.height
+                );
+                let view = c.ivars().view.borrow();
+                eprintln!(
+                    "smoke:   busy={} refresh={:?} placeholder={:?}",
+                    view.busy, view.refresh_ms, view.placeholder
+                );
+                for (region, node) in [("above", &view.above), ("below", &view.below)] {
+                    if let Some(node) = node {
+                        eprintln!("smoke:   {region}: {}", describe(node).replace('\n', " / "));
+                    }
+                }
+                drop(view);
+                if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
+                    ui.snapshot(&path);
+                }
+                if std::env::var_os("BARKLEY_SMOKE_BLOCKS").is_some() {
+                    return c.smoke_blocks();
+                }
+                if std::env::var_os("BARKLEY_SMOKE_REOPEN").is_some() {
+                    return c.smoke_reopen();
+                }
+                std::process::exit(0);
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+    }
+
+    /// Debug-only (`BARKLEY_SMOKE_BLOCKS=1` after `BARKLEY_SMOKE_ENTER`): list the
+    /// selectable blocks, select the second-to-last with ↑↑, snapshot, then
+    /// quote it with ⌘R and snapshot the multi-line input. Never copies.
+    fn smoke_blocks(&self) {
+        let ui = self.ui();
+        let n = ui.block_count();
+        eprintln!("smoke: blocks={n}");
+        for i in 0..n {
+            eprintln!("smoke:   [{i}] {:?}", ui.block_text(i).unwrap_or_default());
+        }
+        self.move_block(-1);
+        self.move_block(-1);
+        eprintln!("smoke: selected={:?}", ui.selected_block());
+        let png = std::env::var("BARKLEY_SMOKE_PNG").ok();
+        let delayed = move |secs: f64, f: Box<dyn Fn(&Controller)>| {
+            let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| with(|c| f(c)));
+            unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+        };
+        let p1 = png.clone();
+        delayed(
+            0.4,
+            Box::new(move |c| {
+                if let Some(p) = &p1 {
+                    c.ui().snapshot(&p.replace(".png", "-selected.png"));
+                }
+                c.quote_block();
+                eprintln!("smoke: quote={:?}", c.ivars().quote.borrow());
+            }),
+        );
+        delayed(
+            1.0,
+            Box::new(move |c| {
+                if let Some(p) = &png {
+                    c.ui().snapshot(&p.replace(".png", "-quoted.png"));
+                }
+                if std::env::var_os("BARKLEY_SMOKE_REPLY").is_none() {
+                    std::process::exit(0);
+                }
+                c.set_field("what does this do? one sentence");
+                c.submit();
+            }),
+        );
+        let png2 = std::env::var("BARKLEY_SMOKE_PNG").ok();
+        delayed(
+            12.0,
+            Box::new(move |c| {
+                if let Some(above) = &c.ivars().view.borrow().above {
+                    eprintln!("smoke: after reply: {}", describe(above).replace('\n', " / "));
+                }
+                if let Some(p) = &png2 {
+                    c.ui().snapshot(&p.replace(".png", "-sent.png"));
+                }
+                std::process::exit(0);
+            }),
+        );
+    }
+
+    /// Debug-only (`BARKLEY_SMOKE_REOPEN=1` after `BARKLEY_SMOKE_ENTER`): hide and
+    /// reopen the panel, as you would to get back later, then log the rows it shows.
+    fn smoke_reopen(&self) {
+        self.hide();
+        self.show();
+        let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            with(|c| {
+                let ui = c.ui();
+                let pill = c.ivars().pin.borrow().as_ref().map(|p| p.label.clone());
+                eprintln!(
+                    "smoke: reopened, pill={pill:?} field={:?} scope={:?}",
+                    ui.field.stringValue().to_string(),
+                    c.scope_ids()
+                );
+                for it in c.ivars().items.borrow().iter() {
+                    eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.tag, it.action);
+                }
+                if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
+                    ui.snapshot(&path.replace(".png", "-reopened.png"));
+                }
+                if std::env::var_os("BARKLEY_SMOKE_REOPEN_ENTER").is_some() {
+                    c.run_row(0);
+                    let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+                        with(|c| {
+                            let view = c.ivars().view.borrow();
+                            eprintln!("smoke: back in scope={:?}", c.scope_ids());
+                            if let Some(node) = &view.above {
+                                eprintln!("smoke:   above: {}", describe(node).replace('\n', " / "));
+                            }
+                        });
+                        std::process::exit(0);
+                    });
+                    unsafe {
+                        objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &block)
+                    };
+                    return;
+                }
+                std::process::exit(0);
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, false, &block) };
+    }
+}
+
+/// Debug: a node tree as one line of text.
+#[cfg(debug_assertions)]
+fn describe(node: &barkley_core::Node) -> String {
+    use barkley_core::Node;
+    match node {
+        Node::List(items) => format!("list[{}]", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", ")),
+        Node::Column { children, .. } => {
+            format!("column[{}]", children.iter().map(describe).collect::<Vec<_>>().join(" | "))
+        }
+        Node::Text { text, style, .. } => format!("text({style:?}: {text})"),
+        Node::Code { text, .. } => format!("code({text})"),
+        Node::Bubble { child, .. } => format!("bubble({})", describe(child)),
+        Node::Quote { child } => format!("quote({})", describe(child)),
+        Node::Spinner { label } => format!("spinner({})", label.as_deref().unwrap_or("")),
+        Node::Image { path, .. } => format!("image({path})"),
+        Node::Divider => "divider".into(),
+        Node::Unknown => "unknown".into(),
     }
 }
 
@@ -540,6 +1291,79 @@ pub fn hover(window_point: objc2_foundation::NSPoint) {
     with(|c| c.hover(window_point));
 }
 
-pub fn results_ready(dispatcher: &Arc<Dispatcher>, generation: u64, items: Vec<Item>) {
-    with(|c| c.results_ready(dispatcher, generation, items));
+pub fn view_ready(token: u64, source: Source, view: View) {
+    with(|c| c.view_ready(token, source, view));
+}
+
+/// At most 3 lines and 240 characters of `text`, with "…" if cut.
+fn quote_preview(text: &str) -> String {
+    let text = text.trim();
+    let mut cut = text.lines().count() > 3;
+    let mut out: String = text.lines().take(3).collect::<Vec<_>>().join("\n");
+    if out.chars().count() > 240 {
+        out = out.chars().take(240).collect::<String>().trim_end().to_string();
+        cut = true;
+    }
+    if cut {
+        out.push('…');
+    }
+    out
+}
+
+/// Whether Shift is held in the event being handled (Shift-Enter adds a line).
+fn shift_held() -> bool {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        .is_some_and(|e| e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift))
+}
+
+/// ⌃C: empty the input, like a shell. False when it's already empty.
+/// Whether the panel takes a drop of files now (only inside a chat).
+pub fn accepts_files() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.ivars().scope.borrow().is_some()))
+}
+
+/// ⌘V in a chat with copied files or an image: attach them. False: paste as usual.
+pub fn paste_files() -> bool {
+    accepts_files() && drop_files(crate::attach::pasted_files())
+}
+
+pub fn drop_files(paths: Vec<String>) -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.drop_files(paths)))
+}
+
+pub fn remove_file(index: usize) {
+    with(|c| c.remove_file(index));
+}
+
+/// How long a picked answer stays marked, at least.
+const CHOSEN_MIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The name a view's `keys` use for an editing command, e.g. ⇧⇥ → "shift+tab".
+fn key_name(cmd: Sel) -> Option<&'static str> {
+    (cmd == sel!(insertBacktab:)).then_some("shift+tab")
+}
+
+pub fn clear_input() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.clear_input()))
+}
+
+pub fn copy_block() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.copy_block()))
+}
+
+pub fn quote_block() -> bool {
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.quote_block()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_preview_marks_only_real_cuts() {
+        assert_eq!(quote_preview("one\r\ntwo"), "one\ntwo");
+        assert_eq!(quote_preview("a\nb\nc\nd"), "a\nb\nc…");
+    }
 }

@@ -30,7 +30,17 @@ impl Query {
 pub enum Action {
     OpenUrl(String),
     Copy(String),
-    Run { cmd: String, args: Vec<String> },
+    Run {
+        cmd: String,
+        args: Vec<String>,
+    },
+    /// Hand the input to plugin `plugin` (its id) under `scope`; with
+    /// `submit`, send that text straight away.
+    Enter {
+        plugin: String,
+        scope: String,
+        submit: Option<String>,
+    },
     Nothing,
 }
 
@@ -54,6 +64,10 @@ pub struct Item {
     pub verb: Option<String>,
     /// Short status at the row's right edge, e.g. "Current".
     pub tag: Option<String>,
+    /// Rows with the same group sit together under a header with this name.
+    pub group: Option<String>,
+    /// A status dot (see [`Status`]).
+    pub status: Option<Status>,
     /// Rendered as an error row (e.g. a script plugin failed).
     pub is_error: bool,
 }
@@ -68,6 +82,8 @@ impl Item {
             icon: None,
             verb: None,
             tag: None,
+            group: None,
+            status: None,
             is_error: false,
         }
     }
@@ -92,13 +108,121 @@ impl Item {
 
 pub trait Plugin: Send + Sync {
     fn id(&self) -> &str;
+    /// Display name, e.g. for the pill when the input is pinned to this plugin.
+    fn name(&self) -> &str {
+        self.id()
+    }
     /// `Some("g")` = only consulted when the query starts with `"g "`.
     fn keyword(&self) -> Option<&str>;
     /// Consulted only when no other plugin produced results.
     fn is_fallback(&self) -> bool {
         false
     }
-    fn query(&self, q: &Query) -> Vec<Item>;
+    /// Answer one request with a view. Must return quickly; slow work goes in
+    /// the background and shows up through `refresh_ms`.
+    fn view(&self, req: &ViewRequest) -> View;
+
+    /// The rows for a search, with the keyword stripped when it routed here.
+    fn query(&self, q: &Query) -> Vec<Item> {
+        let arg = if q.keyword.is_some() && q.keyword.as_deref() == self.keyword() { &q.args } else { q.text() };
+        self.view(&ViewRequest::query(arg)).into_items()
+    }
+}
+
+pub use barkley_plugin::{Align, Event, Status, TextStyle};
+
+/// What the app asks a plugin: the input text, the scope it belongs to, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewRequest {
+    pub query: String,
+    pub scope: Option<String>,
+    pub event: Event,
+    /// Dropped files (absolute paths), sent with a submit.
+    pub files: Vec<String>,
+    /// With `Event::Key`: which key.
+    pub key: Option<String>,
+}
+
+impl ViewRequest {
+    pub fn query(text: &str) -> Self {
+        Self { query: text.to_string(), ..Self::default() }
+    }
+}
+
+/// Everything around the input; see `barkley_plugin::View`. Icons are resolved
+/// and actions know their plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct View {
+    pub above: Option<Node>,
+    pub below: Option<Node>,
+    pub placeholder: Option<String>,
+    pub refresh_ms: Option<u64>,
+    pub busy: bool,
+    pub scope: Option<String>,
+    /// ↑ in the empty input sends `Event::Recall`.
+    pub recall: bool,
+    /// Replaces the input's text.
+    pub input: Option<String>,
+    /// A small line under the input.
+    pub footer: Option<String>,
+    /// Keys the plugin handles (sent as `Event::Key`).
+    pub keys: Vec<String>,
+    /// A proposed next message (Tab or → takes it).
+    pub suggestion: Option<String>,
+}
+
+/// One element; see `barkley_plugin::Node`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    List(Vec<Item>),
+    Column { children: Vec<Node>, gap: u32 },
+    Text { text: String, style: TextStyle, align: Align, markdown: bool, selectable: bool },
+    Code { text: String, selectable: bool },
+    Bubble { child: Box<Node>, align: Align },
+    Quote { child: Box<Node> },
+    Image { path: String, align: Align },
+    Spinner { label: Option<String> },
+    Divider,
+    Unknown,
+}
+
+impl View {
+    pub fn list(items: Vec<Item>) -> Self {
+        Self { below: Some(Node::List(items)), ..Self::default() }
+    }
+
+    pub fn error(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::list(vec![Item::error(title, detail)])
+    }
+
+    /// The selectable rows: a list that is the whole `below` region.
+    pub fn items(&self) -> &[Item] {
+        match &self.below {
+            Some(Node::List(items)) => items,
+            _ => &[],
+        }
+    }
+
+    pub fn items_mut(&mut self) -> Option<&mut Vec<Item>> {
+        match &mut self.below {
+            Some(Node::List(items)) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn into_items(self) -> Vec<Item> {
+        match self.below {
+            Some(Node::List(items)) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Nothing to show (so fallbacks may run).
+    pub fn is_empty(&self) -> bool {
+        self.above.is_none()
+            && self.items().is_empty()
+            && !matches!(self.below, Some(ref n) if !matches!(n, Node::List(_)))
+    }
 }
 
 #[cfg(test)]

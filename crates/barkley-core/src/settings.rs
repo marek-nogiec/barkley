@@ -3,13 +3,26 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CONFIG: &str = r#"# Barkley config. Changes apply on restart (or "Reload plugins" for the plugins section).
+pub const DEFAULT_CONFIG: &str = r##"# Barkley config. Changes apply on restart (or "Reload plugins" for the plugins section).
+
+# Keyword of a plugin the panel opens in, e.g. "h". ⌫ or ← on an empty input
+# leaves it for plain search. "" opens plain search.
+default_plugin = ""
 
 [hotkey]
 # Double-tap Command to toggle the panel. Needs Accessibility permission.
 double_cmd = true
 # Chord fallback, works without any permission. Set to "" to disable.
 chord = "alt+space"
+
+[chat]
+# How chats look. Leave a line out (or commented) for the default.
+# font = "New York"         # reply font family, e.g. "Charter", "Avenir Next"; "" = New York
+# weight = 400              # text weight, 100 (thin) to 900 (black); fonts without it use the closest
+# bold_weight = 700         # **bold** text
+# text_opacity = 0.54       # 0–1; the glass brightens text, so 0.54 reads as 85% of full
+# glass_opacity = 0.9       # how solid a chat's glass is, 0 (clear) to 1 (solid)
+# glass_color = ""          # glass tint as "#rrggbb"; "" = charcoal in dark mode, light in light mode
 
 [plugins]
 # Your own plugins. A folder here with the same name as a bundled plugin replaces it.
@@ -23,12 +36,15 @@ dir = "~/Library/Application Support/Barkley/plugins"
 #
 # [plugin.audio]
 # enabled = false
-"#;
+"##;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Keyword of the plugin the panel opens pinned to; empty: plain search.
+    pub default_plugin: String,
     pub hotkey: HotkeySettings,
+    pub chat: ChatSettings,
     pub plugins: PluginSettings,
     /// `[plugin.<folder-name>]` sections.
     pub plugin: BTreeMap<String, PluginOverride>,
@@ -55,6 +71,48 @@ pub struct PluginOverride {
 #[serde(default)]
 pub struct PluginSettings {
     pub dir: String,
+}
+
+/// `[chat]`: how chats look.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    /// Reply font family; "" or "New York": the system serif.
+    pub font: String,
+    /// 100–900, as in CSS.
+    pub weight: u16,
+    pub bold_weight: u16,
+    /// Reply text opacity, 0–1.
+    pub text_opacity: f64,
+    /// Chat glass tint opacity, 0–1.
+    pub glass_opacity: f64,
+    /// Glass tint "#rrggbb"; "": the built-in charcoal / light.
+    pub glass_color: String,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            font: String::new(),
+            weight: 400,
+            bold_weight: 700,
+            text_opacity: 0.54,
+            glass_opacity: 0.9,
+            glass_color: String::new(),
+        }
+    }
+}
+
+impl ChatSettings {
+    /// `glass_color` as 0–1 RGB, if it's a valid "#rrggbb".
+    pub fn glass_rgb(&self) -> Option<(f64, f64, f64)> {
+        let hex = self.glass_color.trim().strip_prefix('#')?;
+        if hex.len() != 6 || !hex.is_ascii() {
+            return None;
+        }
+        let part = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|v| f64::from(v) / 255.0);
+        Some((part(0)?, part(2)?, part(4)?))
+    }
 }
 
 impl Default for HotkeySettings {
@@ -120,6 +178,17 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_settings_default_and_override() {
+        let s = Settings::parse("").unwrap();
+        assert_eq!(s.chat, ChatSettings::default());
+        let s = Settings::parse("[chat]\nfont = \"Charter\"\nweight = 300\nglass_color = \"#2e2e2e\"\n").unwrap();
+        assert_eq!((s.chat.font.as_str(), s.chat.weight, s.chat.bold_weight), ("Charter", 300, 700));
+        let (r, g, b) = s.chat.glass_rgb().unwrap();
+        assert!((r - 46.0 / 255.0).abs() < 1e-9 && r == g && g == b);
+        assert_eq!(ChatSettings { glass_color: "nope".into(), ..ChatSettings::default() }.glass_rgb(), None);
+    }
 
     #[test]
     fn default_config_text_matches_default_struct() {

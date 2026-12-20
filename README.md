@@ -41,16 +41,33 @@ System Settings → General → Login Items.
 | Enter / click | run the selected row |
 | ⌘1 … ⌘9 | run that row (hold ⌘ to see the numbers) |
 | Esc / click outside | hide |
+| keyword + Space or Tab (`c `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
+| ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
+| ← on an empty input in a chat | back to the plugin's list |
+| ← on an empty input in a plugin's list | out to plain search |
+| Drop files on the panel in a chat | attached to your next message, shown as chips under the text (✕ on hover removes one) |
+| ⌘V in a chat with a copied file or image | attached the same way (copied text still pastes as text) |
+| → at the end of the input, on a row that opens a chat | opens it, like Enter |
+| ⇧⇥ in a Herdr chat | cycles Claude's mode (shown under the input) |
+| 1–9 in a chat showing choices (e.g. Claude's permission menu) | picks that answer at once |
+| Tab or → in a chat's empty input | takes the suggested message (Claude Code's proposed prompt, shown dimmed) |
+| ⌃C | clear the input |
+| Shift-Enter / ⌥-Enter | new line in the input (it grows to about 6 lines) |
+| ↑ / ↓ in a chat | select a paragraph or code block; Esc deselects |
+| ⌘C / ⌘R on a selected block | copy it / quote it in your next reply |
+| ↑ or ⌫ in an empty chat input | take back a message queued while the reply is being written, to edit it |
 
 Bundled plugins:
 
 | Type | Plugin | Does |
 |---|---|---|
 | `g rust lang` | Web search | Opens a Google search. Any query nothing else matched also gets a "Search Google for …" row. |
-| `g kl`, `g panel` | Bookmarks | Opens the URL you saved under that alias, ranked above the search row. `g` alone lists them all, plus **Edit bookmarks**. See [Bookmarks](#bookmarks). |
+| `b kl`, `b panel` | Bookmarks | Opens the URL you saved under that alias. `b` alone lists them all, plus **Edit bookmarks**. See [Bookmarks](#bookmarks). |
 | `10 km to mi`, `100 f in c`, `2 gb to mb` | Units | Converts length, mass, volume, temperature and data. Enter copies the number. |
 | `audio`, `audio out`, `audio in airpods` | Audio | Lists input/output devices and switches the default. Also lists paired Bluetooth headphones that aren't connected; Enter connects them. Needs Bluetooth permission (asked on first use). |
 | `kill slack` | Kill | Lists matching processes; Enter quits the selected one (SIGTERM). |
+| `c why is the sky blue`, `c` | Claude | Asks Claude in a chat inside the panel. The chat grows upward above the input; Enter sends a follow-up. Conversations keep running when the panel hides. `c` alone lists them with a status dot (writing, failed, unread reply), and typing filters them by their text; Enter reopens one. Needs [Claude Code](https://claude.com/claude-code) installed and signed in. See [Claude](#claude). |
+| `h`, `h barkley` | Herdr | The Claude Code terminals of the Herdr app, grouped by space, with their status. Enter opens one as a chat: its transcript above the input, what you type goes to that Claude, and its permission prompts show as rows to answer. See [Herdr](#herdr). |
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 | `reboot` | Reboot | Restarts the Mac. Apps quit normally first, so unsaved work can stop it. Goes through System Events, so macOS asks for Automation permission once. |
 | `restart bt`, `restart audio`, `restart wifi`, `restart network` | Restart | Turns Bluetooth or Wi-Fi off and on, restarts Core Audio, or cycles every connected network link (Wi-Fi and wired) and flushes DNS. Audio and network ask for your password. `restart` alone lists all four. |
@@ -58,13 +75,23 @@ Bundled plugins:
 ## Config
 
 `~/Library/Application Support/Barkley/config.toml` is created on first run. Open it from the
-menu-bar icon → **Open Config File**. **Reload Config & Plugins** applies plugin changes. Hotkey
-changes need a restart.
+menu-bar icon → **Open Config File**. **Reload Config & Plugins** applies plugin and chat changes.
+Hotkey changes need a restart.
 
 ```toml
+default_plugin = ""        # keyword the panel opens in, e.g. "h"; ⌫ or ← on an empty input leaves it
+
 [hotkey]
 double_cmd = true          # needs Accessibility
 chord = "alt+space"        # "" disables; e.g. "cmd+shift+space"
+
+[chat]                     # how chats look; every line is optional, these are the defaults
+font = "New York"          # reply font family, e.g. "Charter", "Avenir Next"
+weight = 400               # 100 (thin) to 900 (black); fonts without it use the closest
+bold_weight = 700          # **bold** text
+text_opacity = 0.54        # 0–1; the glass brightens text, so 0.54 reads as 85% of full
+glass_opacity = 0.9        # 0 (clear) to 1 (solid)
+glass_color = ""           # "#rrggbb" tint; "" = charcoal in dark mode, light in light mode
 
 [plugins]
 dir = "~/Library/Application Support/Barkley/plugins"
@@ -82,8 +109,8 @@ A folder in your plugins dir with the same name as a bundled plugin replaces the
 
 ### Bookmarks
 
-`~/Library/Application Support/Barkley/bookmarks.toml` is created on first `g`. Open it with
-`g` → **Edit bookmarks**. Edits apply on the next query, no reload needed.
+`~/Library/Application Support/Barkley/bookmarks.toml` is created on first `b`. Open it with
+`b` → **Edit bookmarks**. Edits apply on the next query, no reload needed.
 
 ```toml
 kl = "https://kleszcz.com.pl/"
@@ -92,8 +119,44 @@ panel = { url = "https://kleszcz.com.pl/panel/app", title = "Kleszcz panel" }
 
 An exact alias ranks first, then aliases starting with what you typed, then titles and URLs
 containing it. To keep the file elsewhere (e.g. dotfiles), set
-`[plugin.bookmarks.env] BARKLEY_BOOKMARKS_FILE = "~/dotfiles/bookmarks.toml"`. Bookmarks share
-the `g` keyword with web search; change it with `[plugin.bookmarks] keyword = "…"`.
+`[plugin.bookmarks.env] BARKLEY_BOOKMARKS_FILE = "~/dotfiles/bookmarks.toml"`. Change the
+keyword with `[plugin.bookmarks] keyword = "…"`.
+
+### Claude
+
+`c <question>` starts a conversation on Sonnet at medium effort through your local Claude Code
+CLI (`claude`), so it uses your own Claude sign-in and needs no API key. Each conversation is one
+`claude` process that can search and read the web (no other tools), with nothing saved to
+`claude --resume`. They end when Barkley quits.
+
+In a conversation, Enter sends, ⌫ on an empty field goes back to the list, Esc hides. Change the
+model or effort in config.toml:
+
+```toml
+[plugin.claude.env]
+BARKLEY_CLAUDE_MODEL = "opus"     # default "sonnet"
+BARKLEY_CLAUDE_EFFORT = "low"     # default "medium"
+BARKLEY_CLAUDE_FAST = "1"         # fast mode; only some models (Opus) support it
+BARKLEY_CLAUDE_TOOLS = "WebSearch,WebFetch,Read"  # tools it may use without asking
+```
+
+### Herdr
+
+`h` lists the Claude Code terminals of the Herdr app, grouped by space (project) in the app's
+order, with a status dot (working, waiting on you, done). Typing filters them by title and
+space. Enter opens one: the conversation shows as a chat, refreshed while Claude works, and Enter
+sends what you type with `hc send`. What you send while Claude works goes straight to Claude
+Code, which queues it until the turn ends, so the queue doesn't depend on Barkley. ↑ or ⌫ in the
+empty input takes queued messages back to edit: Barkley presses ↑ in Claude's terminal, reads
+the text from its input box, and backspaces the box empty (never Esc or ⌃C, which would stop
+Claude). When Claude shows a menu (a permission request, "trust this folder?"), the chat shows
+the question and its answers as rows: pick one, or press its number. Barkley moves Claude's
+cursor there with `hc keys` and presses Enter. Until it's answered, nothing else is sent.
+
+The transcript comes from Claude Code's session file, found through the terminal's process and
+Claude's own `~/.claude/sessions/<pid>.json`. Older Claude Code versions don't write that, so
+their chat shows the terminal instead. Barkley finds `hc` and `herdr-app` in `~/.local/bin`; set
+`BARKLEY_HERDR_BIN_DIR` under `[plugin.mini-herdr.env]` if they live elsewhere.
 
 ## Plugins
 
@@ -108,8 +171,9 @@ shape works:
 - **Control:** quit a process, switch audio output, toggle dark mode, connect a VPN, run a script.
 - **Launch:** open a project in your editor, open a URL with the query filled in.
 
-Not a fit (yet): custom UI beyond rows, previews, rows that update on their own while you watch,
-or work that keeps running in the background with nothing typed. A command started by `run` can do
+Beyond rows, a plugin can return a [view](#views): text, bubbles, spinners and lists above or below
+the input, refreshed while work is in progress. Not a fit (yet): images and previews, or work that
+keeps running in the background with nothing typed. A command started by `run` can do
 anything once it's launched, though. If it fails, Barkley reopens with its last stderr line.
 
 ### Add one in two minutes
@@ -174,6 +238,8 @@ from inside the plugin folder, and reads JSON from stdout:
 | `score` | Higher ranks first. Without it, rows keep the order you printed them in. |
 | `verb` | Label next to ↩ on the selected row (default: Open / Copy / Run). |
 | `tag` | Short label at the right edge, e.g. "Current". |
+| `group` | Rows with the same group sit together under a header with its name, e.g. a project. Groups keep the order they first appear in. |
+| `status` | A coloured dot in the icon column (on the icon's corner if there is one): `idle` grey, `running` green and pulsing, `waiting` orange (needs you), `done` blue, `error` red. |
 
 A non-zero exit, invalid JSON or a timeout shows a red error row, and the process group gets killed
 at `timeout_ms`.
@@ -182,7 +248,7 @@ at `timeout_ms`.
 
 ```toml
 name = "Echo"
-keyword = "echo"     # optional; without it the plugin sees every keyword-less query
+keyword = "echo"     # optional, unique (a clash leaves out the later plugin, or keeps a fallback without its keyword); without it the plugin sees every keyword-less query
 run = "./run.sh"     # relative to the plugin folder, exec'd directly (needs chmod +x)
 timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched
@@ -191,7 +257,8 @@ persistent = false   # optional; see "Persistent mode"
 GREETING = "hi"
 ```
 
-Plugins without a keyword run on every query, so keep them fast and return no rows when the text
+Each keyword belongs to one plugin: a second plugin claiming it isn't loaded, and the menu shows
+why. Plugins without a keyword run on every query, so keep them fast and return no rows when the text
 isn't for them (units does this). A plugin typed by its keyword alone (`audio`) gets an empty query.
 
 ### Rust plugins
@@ -241,6 +308,62 @@ running. Each query arrives as a line on stdin, `{"id": 7, "query": "…"}`, and
 with one line, `{"id": 7, "items": […]}`. Use it when startup is expensive. The audio plugin does,
 because CoreAudio's handshake costs ~80 ms per process. A timeout or crash kills the process, and it
 restarts on the next query. `barkley_plugin::run` does all of this for you.
+
+### Views
+
+`items` is shorthand for a list of rows under the input. A plugin can return a `view` instead, with
+element trees for the regions `above` and `below` the input. Barkley sizes and animates the panel
+around them: `above` grows it upward and keeps the newest content in sight, `below` grows it down.
+A `list` that is the whole `below` region is the selectable result list.
+
+```json
+{"view": {
+  "above": {"type": "column", "children": [
+    {"type": "bubble", "align": "trailing", "child": {"type": "text", "text": "Why is the sky blue?"}},
+    {"type": "text", "text": "Because of **Rayleigh** scattering.", "markdown": true},
+    {"type": "spinner", "label": "Thinking…"}
+  ]},
+  "placeholder": "Reply…", "busy": true, "refresh_ms": 120
+}}
+```
+
+| Element | |
+|---|---|
+| `list` | `items`: rows, as above. |
+| `column` | `children`, stacked top to bottom, `gap` points apart (default 12). |
+| `text` | `text`; `style` `body` / `secondary` / `error` / `reading` (the serif New York, larger, roomy lines; chat messages use it); `align` `leading` / `trailing`; `markdown: true` renders `**bold**`, `*italic*` and `` `code` ``. |
+| `code` | `text` in a monospaced, tinted box (e.g. a snippet). |
+| `bubble` | A tinted rounded box around `child`, at most ¾ wide; `align` as for text. |
+| `quote` | `child` with an accent bar on its left. |
+| `message` | One chat message, drawn the same in every plugin: `from` `user` (a bubble on the right; leading `> ` lines show as a quote) or `assistant` (selectable paragraphs and fenced code blocks); `text`. |
+| `tool` | One tool call in a chat, drawn the same in every plugin: `name`, `detail` (e.g. the command or query), `result` (its first line shows under it), `error`, `running` (a spinner instead). |
+| `image` | A picture from a file: `path` (absolute), `align`. Scaled down to fit, with rounded corners. In a chat, your messages show attached images this way. |
+| `spinner` | Activity indicator with an optional `label`. |
+| `divider` | A hairline. |
+
+`text` and `code` take `selectable: true`: the arrow keys then reach them (when there are no rows),
+⌘C copies their text, and ⌘R quotes them in the next submit, sent as `> ` lines above what you
+typed. Unknown elements show a short note, so a plugin built for a newer Barkley still loads.
+
+View fields: `placeholder` for the input, `busy` (spinner in the input bar), `refresh_ms` (ask again
+after that long; how progress and streaming show up), `scope` (below), `recall: true` (there's queued
+text: ↑ or ⌫ in the empty input sends `"event": "recall"`, and the plugin hands the text back), `input`
+(replaces the input's text, e.g. what a recall took back), `footer` (a small line under the input, e.g.
+a mode) and `keys` (keys the plugin handles, e.g. `["shift+tab"]`: pressing one sends
+`"event": "key"` with `"key": "shift+tab"`) and `suggestion` (a proposed next message, shown in the empty
+input; Tab or → puts it in the input).
+
+**Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
+leave (⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing
+sends `"event": "query"` and Enter, with no row selected, `"event": "submit"`. `"submit": "text"`
+on the action sends that text straight away. A view's `scope` moves the input to another scope, e.g.
+from `"new"` to the conversation the plugin just created. Requests look like
+`{"id": 8, "query": "…", "scope": "c1", "event": "submit"}`; refreshes use `"event": "refresh"`.
+Files dropped on the panel come with the submit as `"files": ["/abs/path", …]`;
+`barkley_plugin::chat` has helpers to carry them in a message (`with_files`, `split_files`) and to
+read one for a model (`attachment`: an image as base64, or text).
+Scopes need persistent mode to keep state; one-shot plugins get `$BARKLEY_SCOPE` and `$BARKLEY_EVENT`.
+`barkley_plugin::run_view` handles both modes. The [Claude](plugins/claude) plugin is a full example.
 
 ### Shipping a plugin with Barkley
 

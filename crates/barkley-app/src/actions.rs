@@ -11,7 +11,8 @@ pub fn perform(action: &Action, what: String) {
         Action::OpenUrl(url) => open_url(url),
         Action::Copy(text) => copy(text),
         Action::Run { cmd, args } => run(cmd, args, what),
-        Action::Nothing => {}
+        // Handled by the controller: it hands the input to the plugin.
+        Action::Enter { .. } | Action::Nothing => {}
     }
 }
 
@@ -25,7 +26,7 @@ fn open_url(url: &str) {
     }
 }
 
-fn copy(text: &str) {
+pub fn copy(text: &str) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
     pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });

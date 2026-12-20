@@ -1,0 +1,11 @@
+[package]
+name = "barkley-mini-herdr"
+description = "Barkley plugin: the Claude chats running in herdr, by project, and a chat view to talk to them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+barkley-plugin.workspace = true
+serde_json.workspace = true

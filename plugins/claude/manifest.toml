@@ -1,0 +1,14 @@
+name = "Claude"
+# `c <question>` starts a conversation; `c` alone lists the running ones.
+keyword = "c"
+run = "./barkley-claude"
+# Conversations live in this process, so it must stay running.
+persistent = true
+
+# Talks to the Claude Code CLI (`claude`), signed in with your own account.
+# Override in config.toml, e.g.:
+# [plugin.claude.env]
+# BARKLEY_CLAUDE_MODEL = "opus"      # default "sonnet"
+# BARKLEY_CLAUDE_EFFORT = "low"      # default "medium"
+# BARKLEY_CLAUDE_FAST = "1"          # fast mode, where the model supports it (Opus)
+# BARKLEY_CLAUDE_BIN = "/path/to/claude"
