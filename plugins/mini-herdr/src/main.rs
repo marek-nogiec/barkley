@@ -9,13 +9,12 @@
 //! Claude Code), the chat shows the terminal instead.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use barkley_plugin::claude_code::{Transcript, matches_words, project_dir_name};
 use barkley_plugin::{Event, Item, Node, Speaker, Status, TextStyle, View, chat};
 use serde_json::Value;
 
@@ -24,7 +23,6 @@ const ICON: &str = "bubble.left.and.text.bubble.right";
 const REFRESH_WORKING_MS: u64 = 500;
 const REFRESH_IDLE_MS: u64 = 2000;
 /// Messages shown in a chat, newest last.
-const MAX_MESSAGES: usize = 40;
 /// How long a sent message shows before the transcript has it.
 const SENT_GRACE: Duration = Duration::from_secs(20);
 
@@ -450,7 +448,7 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
     let needle = query.to_lowercase();
     let rows: Vec<Item> = chats
         .iter()
-        .map(|c| (c, Transcript::read(c.session.as_ref(), 256 * 1024)))
+        .map(|c| (c, read_transcript(c.session.as_ref(), 256 * 1024)))
         .filter(|(c, t)| matches_words(&needle, &format!("{} {}", c.title(t), c.project).to_lowercase()))
         .map(|(c, t)| {
             // Without a reply yet, the terminal tells same-titled chats apart.
@@ -659,21 +657,14 @@ impl Chat {
         queue: &VecDeque<String>,
         error: Option<String>,
     ) -> View {
-        let transcript = Transcript::read(self.session.as_ref(), 2 * 1024 * 1024);
+        let transcript = read_transcript(self.session.as_ref(), 2 * 1024 * 1024);
         let mut nodes: Vec<Node> = Vec::new();
         // A running tool call shows its own spinner; then Herdr's step would repeat it.
         let mut tool_spinner = false;
         if self.session.is_some() {
-            // Only the newest unfinished call can still be running.
-            let last_open = transcript.entries.iter().rposition(|e| matches!(e, Entry::Tool { result: None, .. }));
-            nodes.extend(transcript.entries.iter().enumerate().map(|(i, e)| match e {
-                Entry::Said(from, text) => Node::message(*from, text),
-                Entry::Tool { name, input, result, .. } => {
-                    let running = result.is_none() && Some(i) == last_open && self.status == "working";
-                    tool_spinner |= running;
-                    chat::tool_use(name, input, result.as_ref().map(|(t, e)| (t.as_str(), *e)), running)
-                }
-            }));
+            let (chat_nodes, spinning) = transcript.nodes_while(self.status == "working");
+            nodes.extend(chat_nodes);
+            tool_spinner = spinning;
             if transcript.entries.is_empty() {
                 nodes.push(Node::styled(format!("New chat in {}.", self.project), TextStyle::Secondary));
             }
@@ -920,161 +911,14 @@ fn is_hint(line: &str) -> bool {
     l.contains("esc to") || l.contains("enter to")
 }
 
-/// Every word of `needle` (lowercase) is in `haystack` (lowercase). Replies
-/// aren't searched: a long one contains almost any short word.
-fn matches_words(needle: &str, haystack: &str) -> bool {
-    needle.split_whitespace().all(|w| haystack.contains(w))
+/// A chat's session file, read (missing: empty).
+fn read_transcript(session: Option<&Session>, bytes: u64) -> Transcript {
+    session.map(|s| Transcript::read(&s.path, bytes)).unwrap_or_default()
 }
 
 /// A horizontal rule Claude draws above a dialog.
 fn is_rule(line: &str) -> bool {
     line.chars().count() > 3 && line.chars().all(|c| matches!(c, '─' | '╌' | '━' | '-' | '…'))
-}
-
-/// What a session file says: its messages (oldest first) and title.
-#[derive(Debug, Default)]
-struct Transcript {
-    /// What was said, a reply's pieces joined: for titles and summaries.
-    messages: Vec<(Speaker, String)>,
-    /// What the chat shows: messages with the tool calls between them.
-    entries: Vec<Entry>,
-    title: Option<String>,
-}
-
-#[derive(Debug, PartialEq)]
-enum Entry {
-    Said(Speaker, String),
-    Tool {
-        id: String,
-        name: String,
-        input: Value,
-        /// Its output and whether it failed; `None` until it finishes.
-        result: Option<(String, bool)>,
-    },
-}
-
-/// Entries shown in a chat, newest last.
-const MAX_ENTRIES: usize = 80;
-
-impl Transcript {
-    /// The last `bytes` of the session file, parsed. Missing file: empty.
-    fn read(session: Option<&Session>, bytes: u64) -> Self {
-        session.and_then(|s| tail(&s.path, bytes).ok()).map(|t| Self::parse(&t)).unwrap_or_default()
-    }
-
-    fn parse(jsonl: &str) -> Self {
-        let mut t = Transcript::default();
-        for line in jsonl.lines() {
-            let Ok(e) = serde_json::from_str::<Value>(line) else { continue };
-            if e["isSidechain"] == true || e["isMeta"] == true || e["isCompactSummary"] == true {
-                continue;
-            }
-            match e["type"].as_str() {
-                Some("ai-title") => t.title = e["aiTitle"].as_str().map(str::to_string),
-                // A message typed while Claude was working: delivered mid-turn as an attachment.
-                Some("attachment") if e["attachment"]["type"] == "queued_command" => {
-                    let text = e["attachment"]["prompt"].as_str().unwrap_or_default().to_string();
-                    if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
-                        t.messages.push((Speaker::User, text.clone()));
-                        t.entries.push(Entry::Said(Speaker::User, text));
-                    }
-                }
-                Some("user") => {
-                    t.fill_results(&e["message"]["content"]);
-                    let text = text_of(&e["message"]["content"]);
-                    // Tool results, slash commands and reminders aren't things you said.
-                    if !text.trim().is_empty() && !text.trim_start().starts_with('<') {
-                        t.messages.push((Speaker::User, text.clone()));
-                        t.entries.push(Entry::Said(Speaker::User, text));
-                    }
-                }
-                Some("assistant") => {
-                    t.add_reply_blocks(&e["message"]["content"]);
-                    let text = text_of(&e["message"]["content"]);
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    // One reply spans several entries (text, tool calls, more text).
-                    match t.messages.last_mut() {
-                        Some((Speaker::Assistant, prev)) => {
-                            prev.push_str("\n\n");
-                            prev.push_str(&text);
-                        }
-                        _ => t.messages.push((Speaker::Assistant, text)),
-                    }
-                }
-                _ => {}
-            }
-        }
-        let skip = t.messages.len().saturating_sub(MAX_MESSAGES);
-        t.messages.drain(..skip);
-        let skip = t.entries.len().saturating_sub(MAX_ENTRIES);
-        t.entries.drain(..skip);
-        t
-    }
-
-    /// A reply's text and tool calls, in order; text right after text joins it.
-    fn add_reply_blocks(&mut self, content: &Value) {
-        for block in content.as_array().into_iter().flatten() {
-            match block["type"].as_str() {
-                Some("text") => {
-                    let text = block["text"].as_str().unwrap_or_default();
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    match self.entries.last_mut() {
-                        Some(Entry::Said(Speaker::Assistant, prev)) => {
-                            prev.push_str("\n\n");
-                            prev.push_str(text);
-                        }
-                        _ => self.entries.push(Entry::Said(Speaker::Assistant, text.to_string())),
-                    }
-                }
-                Some("tool_use") => self.entries.push(Entry::Tool {
-                    id: block["id"].as_str().unwrap_or_default().to_string(),
-                    name: block["name"].as_str().unwrap_or("tool").to_string(),
-                    input: block["input"].clone(),
-                    result: None,
-                }),
-                _ => {}
-            }
-        }
-    }
-
-    /// Tool results in a user entry, onto the calls they answer.
-    fn fill_results(&mut self, content: &Value) {
-        for block in content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
-            let id = block["tool_use_id"].as_str().unwrap_or_default();
-            let output = match &block["content"] {
-                Value::String(s) => s.clone(),
-                other => text_of(other),
-            };
-            let failed = block["is_error"] == true;
-            if let Some(Entry::Tool { result, .. }) =
-                self.entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool { id: i, .. } if i == id))
-            {
-                *result = Some((output, failed));
-            }
-        }
-    }
-
-    fn last_reply(&self) -> String {
-        self.messages.iter().rev().find(|m| m.0 == Speaker::Assistant).map(|m| chat::summary(&m.1)).unwrap_or_default()
-    }
-}
-
-/// The text of a message's content: a string, or its `text` blocks joined.
-fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter(|b| b["type"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
-        _ => String::new(),
-    }
 }
 
 /// Claude Code's terminal title without its spinner glyph, e.g. "✳ Fix tests" → "Fix tests".
@@ -1109,25 +953,8 @@ fn brief_summary(id: &str) -> Option<String> {
     brief["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// Claude Code's folder name for a working directory: every other character as `-`.
-fn project_dir_name(cwd: &str) -> String {
-    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
-}
-
 fn find_session_file(projects: &Path, id: &str) -> Option<PathBuf> {
     std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(format!("{id}.jsonl"))).find(|p| p.is_file())
-}
-
-/// The last `bytes` of a file, from the first whole line.
-fn tail(path: &Path, bytes: u64) -> std::io::Result<String> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
-    let start = len.saturating_sub(bytes);
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    Ok(if start > 0 { text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default() } else { text })
 }
 
 /// The terminal's text: the visible screen (`lines` 0) or that much history too.
@@ -1179,6 +1006,7 @@ fn home() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barkley_plugin::claude_code::{Entry, tail};
 
     /// The chat rows of `list`, without the projects' header rows.
     fn chat_rows(chats: &[Chat], query: &str) -> Vec<Item> {

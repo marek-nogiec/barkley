@@ -34,6 +34,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod chat;
+pub mod claude_code;
 pub use chat::Speaker;
 
 /// What a plugin prints: `items` (rows under the input) or a whole `view`.
