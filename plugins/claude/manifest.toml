@@ -2,6 +2,8 @@ name = "Claude"
 # `c <question>` starts a conversation; `c` alone lists the running ones.
 keyword = "c"
 run = "./barkley-claude"
+icon = "sparkle"
+description = "Ask Claude, continue Claude app sessions"
 # Conversations live in this process, so it must stay running.
 persistent = true
 # The first `c` reads the Claude app's session records (hundreds of files).

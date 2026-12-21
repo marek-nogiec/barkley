@@ -3,6 +3,8 @@ keyword = "g"
 # Also answers any query nothing else matched.
 fallback = true
 run = "./run.sh"
+icon = "magnifyingglass"
+description = "Search Google"
 timeout_ms = 500
 
 [env]

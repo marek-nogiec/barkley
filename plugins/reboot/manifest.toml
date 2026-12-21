@@ -1,4 +1,6 @@
 name = "Reboot"
 keyword = "reboot"
 run = "./run.sh"
+icon = "power"
+description = "Restart the Mac"
 timeout_ms = 500

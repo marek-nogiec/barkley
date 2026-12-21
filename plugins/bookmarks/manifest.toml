@@ -2,6 +2,8 @@ name = "Bookmarks"
 # `b kl` opens the URL saved as `kl`; `b` alone lists them all.
 keyword = "b"
 run = "./barkley-bookmarks"
+icon = "bookmark"
+description = "Open saved links"
 timeout_ms = 500
 
 # The bookmarks live in ~/Library/Application Support/Barkley/bookmarks.toml (created

@@ -42,6 +42,7 @@ System Settings → General → Login Items.
 | ⌘1 … ⌘9 | run that row (hold ⌘ to see the numbers) |
 | Esc / click outside | hide |
 | keyword + Space or Tab (`c `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
+| ↓ on an empty input | the installed plugins with their icons; moving to one puts its keyword in the input, and Enter, → or Space pins it (↑ from the first leaves the list) |
 | ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
 | ← on an empty input in a chat | back to the plugin's list |
 | ← on an empty input in a plugin's list | out to plain search |
@@ -261,6 +262,8 @@ at `timeout_ms`.
 name = "Echo"
 keyword = "echo"     # optional, unique (a clash leaves out the later plugin, or keeps a fallback without its keyword); without it the plugin sees every keyword-less query
 run = "./run.sh"     # relative to the plugin folder, exec'd directly (needs chmod +x)
+icon = "hand.wave"   # optional; for the plugin list (↓): an SF Symbol name, or an image file in the folder
+description = "Says hello"  # optional; one line under its name in the plugin list
 timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched
 persistent = false   # optional; see "Persistent mode"

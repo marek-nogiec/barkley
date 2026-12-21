@@ -12,7 +12,7 @@ pub fn perform(action: &Action, what: String) {
         Action::Copy(text) => copy(text),
         Action::Run { cmd, args } => run(cmd, args, what),
         // Handled by the controller: it hands the input to the plugin.
-        Action::Enter { .. } | Action::Nothing => {}
+        Action::Enter { .. } | Action::Pin(_) | Action::Nothing => {}
     }
 }
 
