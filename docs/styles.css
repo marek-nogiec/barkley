@@ -318,6 +318,7 @@ svg {
 }
 
 .section-heading > p:last-child,
+.section-heading > p.lede,
 .download-card > div:first-child > p {
   margin: 0;
   color: var(--ink-muted);
@@ -865,6 +866,109 @@ footer {
   font-size: 12.5px;
 }
 
+.chat-desktop {
+  padding: 40px 22px;
+}
+
+.chat-glass {
+  background: rgb(36 33 30 / 72%);
+}
+
+.chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px 22px 16px;
+}
+
+.chat-log p {
+  margin: 0;
+}
+
+.msg-user {
+  align-self: flex-end;
+  max-width: 75%;
+  padding: 9px 14px;
+  background: rgb(255 255 255 / 10%);
+  border-radius: 16px;
+  font: 15px/1.45 "New York", ui-serif, Georgia, serif;
+}
+
+.msg-claude {
+  color: rgb(255 255 255 / 85%);
+  font: 15px/1.55 "New York", ui-serif, Georgia, serif;
+}
+
+.msg-claude code {
+  font-size: 13px;
+}
+
+.msg-tool {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: 2px 7px;
+  align-items: center;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.msg-tool .dot {
+  width: 8px;
+  height: 8px;
+  background: var(--green);
+  border-radius: 50%;
+}
+
+.msg-tool strong {
+  color: var(--ink);
+}
+
+.msg-tool small {
+  grid-column: 2 / -1;
+  color: var(--ink-faint);
+}
+
+.chat-query {
+  padding: 9px 18px;
+  background: rgb(255 255 255 / 5%);
+  border-top: 1px solid rgb(255 255 255 / 10%);
+}
+
+.chat-query svg {
+  width: 17px;
+  height: 17px;
+}
+
+.pill {
+  padding: 2px 10px;
+  color: #dbe7ff;
+  background: rgb(80 130 230 / 45%);
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.chat-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+  padding: 14px 20px 16px;
+  font-size: 18px;
+}
+
+.chat-input .caret {
+  height: 21px;
+  margin-left: -8px;
+}
+
+.chat-input small {
+  flex-basis: 100%;
+  margin-top: 10px;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+
 .write-grid {
   display: grid;
   grid-template-columns: 0.9fr 1.1fr;
@@ -878,6 +982,10 @@ footer {
 
 .write-grid .section-heading {
   margin-bottom: 0;
+}
+
+.section-heading > p.lede + p {
+  margin-top: 14px;
 }
 
 .write-link {
