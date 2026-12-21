@@ -674,6 +674,9 @@ impl Chat {
                     chat::tool_use(name, input, result.as_ref().map(|(t, e)| (t.as_str(), *e)), running)
                 }
             }));
+            if transcript.entries.is_empty() {
+                nodes.push(Node::styled(format!("New chat in {}.", self.project), TextStyle::Secondary));
+            }
         } else {
             nodes.push(Node::styled(
                 "This Claude doesn't say where its transcript is, so here's its terminal. \
@@ -1088,7 +1091,14 @@ fn session(pid: u64) -> Option<Session> {
     let id = meta["sessionId"].as_str()?;
     let cwd = meta["cwd"].as_str().unwrap_or_default();
     let guess = projects.join(project_dir_name(cwd)).join(format!("{id}.jsonl"));
-    let path = if guess.is_file() { guess } else { find_session_file(&projects, id)? };
+    // A new Claude writes its transcript only with the first prompt: until
+    // then it's where it will be. Search the other folders only when Claude
+    // names this one differently (that search reads every project folder).
+    let path = if guess.is_file() || guess.parent().is_some_and(Path::is_dir) {
+        guess
+    } else {
+        find_session_file(&projects, id).unwrap_or(guess)
+    };
     Some(Session { path, name: meta["name"].as_str().map(str::to_string), brief: brief_summary(id) })
 }
 
