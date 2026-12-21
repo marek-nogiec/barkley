@@ -22,7 +22,7 @@
     <meta name="twitter:card" content="summary_large_image">
     <link rel="canonical" href="https://nogiec.org/barkley/">
     <link rel="icon" href="favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="styles.css?v=2">
+    <link rel="stylesheet" href="styles.css?v=3">
     <title>Barkley — Double-tap ⌘. Type. Done.</title>
   </head>
   <body>
@@ -204,11 +204,55 @@
         </div>
       </section>
 
+      <section class="section shell" id="chat">
+        <div class="write-grid">
+          <div class="section-heading">
+            <p class="eyebrow">Chat</p>
+            <h2>Ask Claude <br>without switching apps.</h2>
+            <p class="lede">
+              Type <b class="key">c</b> and a question: the answer streams in
+              above the input, in a calm serif with real Markdown. Drop in
+              screenshots or files, quote a reply, and leave it running while
+              the panel hides. <b class="key">c</b> alone lists your chats with
+              a status dot.
+            </p>
+            <p>
+              Run Claude Code in the Herdr app?
+              <b class="key">h</b> lists its terminals by project and opens any of
+              them as the same chat. Answer its permission menus with a number,
+              cycle its mode with ⇧⇥, and queue a message while it works.
+            </p>
+          </div>
+
+          <div class="desktop chat-desktop" aria-label="Barkley panel showing a chat with Claude">
+            <div class="glass chat-glass">
+              <div class="chat-log">
+                <p class="msg-user">why does my build fail on CI but not locally?</p>
+                <p class="msg-tool"><span class="dot"></span><strong>Bash</strong> cargo build --locked<small>error: the lock file needs to be updated</small></p>
+                <p class="msg-claude">
+                  CI builds with <code>--locked</code>, and your
+                  <code>Cargo.lock</code> is out of date. Run
+                  <code>cargo update -p serde</code> and commit the lock file.
+                </p>
+              </div>
+              <div class="query chat-query">
+                <svg aria-hidden="true"><use href="#i-search"></use></svg>
+                <b class="pill">Herdr</b>
+              </div>
+              <div class="chat-input">
+                <span class="typed">thanks, do it</span><i class="caret" aria-hidden="true"></i>
+                <small>⏵⏵ accept edits on (⇧⇥ to cycle)</small>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="section screenshots shell" id="plugins">
         <div class="section-heading section-heading-centered">
           <p class="eyebrow">Bundled plugins</p>
           <h2>Useful the moment it starts.</h2>
-          <p>Web search, unit conversion, audio devices, quitting apps, emptying the Trash and restarting Wi-Fi, Bluetooth or the whole Mac, all built as ordinary plugins you can copy.</p>
+          <p>Claude chats, Herdr terminals, web search, bookmarks, unit conversion, audio devices, quitting apps, emptying the Trash and restarting Wi-Fi, Bluetooth or the whole Mac, all built as ordinary plugins you can copy.</p>
         </div>
 
         <div class="screenshot-grid">
