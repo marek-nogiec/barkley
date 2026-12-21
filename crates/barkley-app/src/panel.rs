@@ -42,6 +42,8 @@ const LIST_PAD: f64 = 8.0;
 pub const ROW_H: f64 = 56.0;
 /// Room above the first row of a group for its name.
 pub const HEADER_H: f64 = 30.0;
+/// A group header that is a row of its own (`Item::header`): selectable.
+pub const HEADER_ROW_H: f64 = 38.0;
 const MAX_ROWS: usize = barkley_core::dispatch::MAX_RESULTS;
 /// The window spans the screen's full height so the glass can grow down
 /// (results) or up (chat); everything outside the glass is transparent and
@@ -279,13 +281,16 @@ define_class!(
         fn draw_selection(&self, _dirty: NSRect) {
             // Only the row itself, not a group header above it.
             let b = self.bounds();
-            let y = if self.isFlipped() { b.origin.y + b.size.height - ROW_H } else { b.origin.y };
+            // A header row (shorter than a row) gets a pill of its own height.
+            let h = if b.size.height < ROW_H { b.size.height } else { ROW_H };
+            let y = if self.isFlipped() { b.origin.y + b.size.height - h } else { b.origin.y };
             let r = NSRect::new(
                 NSPoint::new(b.origin.x + PILL_INSET, y + 2.0),
-                NSSize::new(b.size.width - 2.0 * PILL_INSET, ROW_H - 4.0),
+                NSSize::new(b.size.width - 2.0 * PILL_INSET, h - 4.0),
             );
+            let radius = 16.0_f64.min((h - 4.0) / 2.0);
             label_alpha(0.11).setFill();
-            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 16.0, 16.0).fill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius).fill();
         }
     }
 );
@@ -1166,13 +1171,63 @@ pub fn verb(item: &Item) -> Option<&str> {
 /// Result row: icon, title over subtitle, and an accessory on the right.
 /// The group name to show above `row`: its group, when the row before has another.
 pub fn row_header(items: &[Item], row: usize) -> Option<&str> {
-    let group = items.get(row)?.group.as_deref()?;
+    let item = items.get(row)?;
+    if item.header {
+        return None; // it is the header
+    }
+    let group = item.group.as_deref()?;
     let prev = row.checked_sub(1).and_then(|r| items.get(r)).and_then(|it| it.group.as_deref());
     (prev != Some(group)).then_some(group)
 }
 
 pub fn row_height(items: &[Item], row: usize) -> f64 {
-    if row_header(items, row).is_some() { ROW_H + HEADER_H } else { ROW_H }
+    if items.get(row).is_some_and(|it| it.header) {
+        HEADER_ROW_H
+    } else if row_header(items, row).is_some() {
+        ROW_H + HEADER_H
+    } else {
+        ROW_H
+    }
+}
+
+/// A group header row: the group name like a plain header, plus the verb
+/// and ↩ when selected.
+fn header_cell(mtm: MainThreadMarker, item: &Item, width: f64, selected: bool) -> Retained<NSTableCellView> {
+    let h = HEADER_ROW_H;
+    let cell =
+        NSTableCellView::initWithFrame(NSTableCellView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(width, h)));
+    let icon_x = PILL_INSET + 14.0;
+    let right = width - PILL_INSET - 14.0;
+    let mut text_right = right;
+    if selected {
+        let badge = key_badge(mtm, "\u{21a9}", right);
+        let mut f = badge.frame();
+        f.origin.y = (h - f.size.height) / 2.0;
+        badge.setFrame(f);
+        cell.addSubview(&badge);
+        let verb = verb(item).unwrap_or("Open");
+        let l = label(
+            mtm,
+            verb,
+            13.0,
+            NSRect::new(NSPoint::new(f.origin.x - 108.0, (h - 18.0) / 2.0), NSSize::new(100.0, 18.0)),
+        );
+        l.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        l.setAlignment(NSTextAlignment::Right);
+        cell.addSubview(&l);
+        text_right = f.origin.x - 116.0;
+    }
+    let name = label(
+        mtm,
+        &item.title,
+        12.0,
+        NSRect::new(NSPoint::new(icon_x, (h - 16.0) / 2.0), NSSize::new((text_right - icon_x).max(40.0), 16.0)),
+    );
+    name.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold })));
+    name.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    cell.addSubview(&name);
+    unsafe { cell.setTextField(Some(&name)) };
+    cell
 }
 
 /// The cell for `items[row]`, with its group's header above it when it starts one.
@@ -1184,6 +1239,9 @@ pub fn make_cell(
     accessory: Accessory,
 ) -> Option<Retained<NSTableCellView>> {
     let item = items.get(row)?;
+    if item.header {
+        return Some(header_cell(mtm, item, width, matches!(accessory, Accessory::Enter)));
+    }
     let header = row_header(items, row);
     let cell = NSTableCellView::initWithFrame(
         NSTableCellView::alloc(mtm),

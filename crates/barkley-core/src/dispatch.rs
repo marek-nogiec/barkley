@@ -134,7 +134,8 @@ fn rank(items: &mut Vec<Item>, needle: &str) {
 }
 
 /// Pull rows of one group together, groups in the order their best row
-/// ranked. Stable, so rank order holds inside a group.
+/// ranked, each group's header row first. Stable, so rank order holds
+/// inside a group.
 fn group(items: &mut [Item]) {
     let mut order: Vec<Option<String>> = Vec::new();
     for it in items.iter() {
@@ -142,9 +143,8 @@ fn group(items: &mut [Item]) {
             order.push(it.group.clone());
         }
     }
-    if order.len() > 1 {
-        items.sort_by_key(|it| order.iter().position(|g| *g == it.group));
-    }
+    // A group's header row leads it, however it ranked.
+    items.sort_by_key(|it| (order.iter().position(|g| *g == it.group), !it.header));
 }
 
 #[cfg(test)]

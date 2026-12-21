@@ -68,6 +68,8 @@ pub struct Item {
     pub group: Option<String>,
     /// A status dot (see [`Status`]).
     pub status: Option<Status>,
+    /// Drawn as its group's header, yet selectable; first in its group.
+    pub header: bool,
     /// Rendered as an error row (e.g. a script plugin failed).
     pub is_error: bool,
 }
@@ -84,6 +86,7 @@ impl Item {
             tag: None,
             group: None,
             status: None,
+            header: false,
             is_error: false,
         }
     }
