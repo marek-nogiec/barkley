@@ -73,14 +73,31 @@ const GLASS_GRAY_LIGHT: f64 = 0.93;
 
 /// The glass tint at `alpha`, gray for dark or light mode as the panel's
 /// appearance changes.
+/// Text-colored ink at `alpha` (black in light mode, white in dark) that
+/// follows appearance changes. `labelColor().colorWithAlphaComponent` gets
+/// fixed to the appearance it was made in, so a chat built in dark mode stayed
+/// white after the switch to light.
+pub fn label_alpha(alpha: f64) -> Retained<NSColor> {
+    let provider = block2::RcBlock::new(move |appearance: std::ptr::NonNull<objc2_app_kit::NSAppearance>| {
+        let white = if is_dark(unsafe { appearance.as_ref() }) { 1.0 } else { 0.0 };
+        let color = Retained::autorelease_return(NSColor::colorWithWhite_alpha(white, alpha));
+        std::ptr::NonNull::new(color).expect("a color")
+    });
+    // SAFETY: the provider returns a valid, autoreleased color.
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
+}
+
+fn is_dark(appearance: &objc2_app_kit::NSAppearance) -> bool {
+    let names = objc2_foundation::NSArray::from_slice(&[unsafe { objc2_app_kit::NSAppearanceNameAqua }, unsafe {
+        objc2_app_kit::NSAppearanceNameDarkAqua
+    }]);
+    let best = appearance.bestMatchFromAppearancesWithNames(&names);
+    best.is_some_and(|n| &*n == unsafe { objc2_app_kit::NSAppearanceNameDarkAqua })
+}
+
 fn glass_tint(alpha: f64) -> Retained<NSColor> {
     let provider = block2::RcBlock::new(move |appearance: std::ptr::NonNull<objc2_app_kit::NSAppearance>| {
-        let names = objc2_foundation::NSArray::from_slice(&[unsafe { objc2_app_kit::NSAppearanceNameAqua }, unsafe {
-            objc2_app_kit::NSAppearanceNameDarkAqua
-        }]);
-        let best = unsafe { appearance.as_ref() }.bestMatchFromAppearancesWithNames(&names);
-        let dark = best.is_some_and(|n| &*n == unsafe { objc2_app_kit::NSAppearanceNameDarkAqua });
-        let white = if dark { GLASS_GRAY_DARK } else { GLASS_GRAY_LIGHT };
+        let white = if is_dark(unsafe { appearance.as_ref() }) { GLASS_GRAY_DARK } else { GLASS_GRAY_LIGHT };
         let color = Retained::autorelease_return(NSColor::colorWithWhite_alpha(white, alpha));
         std::ptr::NonNull::new(color).expect("a color")
     });
@@ -267,7 +284,7 @@ define_class!(
                 NSPoint::new(b.origin.x + PILL_INSET, y + 2.0),
                 NSSize::new(b.size.width - 2.0 * PILL_INSET, ROW_H - 4.0),
             );
-            NSColor::labelColor().colorWithAlphaComponent(0.11).setFill();
+            label_alpha(0.11).setFill();
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 16.0, 16.0).fill();
         }
     }
@@ -435,7 +452,7 @@ impl PanelUi {
         let strip = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
         strip.setBoxType(NSBoxType::Custom);
         strip.setBorderWidth(0.0);
-        strip.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.05));
+        strip.setFillColor(&label_alpha(0.05));
         strip.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         strip.setHidden(true);
         bar.addSubview(&strip);
@@ -538,7 +555,7 @@ impl PanelUi {
         tray_bg.setBoxType(NSBoxType::Custom);
         tray_bg.setBorderWidth(0.0);
         tray_bg.setCornerRadius(12.0);
-        tray_bg.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.05));
+        tray_bg.setFillColor(&label_alpha(0.05));
         tray_bg.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         tray.addSubview(&tray_bg);
         tray.setHidden(true);
@@ -1268,7 +1285,7 @@ fn key_badge(mtm: MainThreadMarker, text: &str, right: f64) -> Retained<NSBox> {
     b.setBoxType(NSBoxType::Custom);
     b.setBorderWidth(0.0);
     b.setCornerRadius(6.0);
-    b.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.1));
+    b.setFillColor(&label_alpha(0.1));
     b.setContentViewMargins(NSSize::new(0.0, 0.0));
     b.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
     let l = label(mtm, text, 12.5, NSRect::new(NSPoint::new(0.0, 3.0), NSSize::new(w, 16.0)));

@@ -253,12 +253,7 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64, blocks: &mut Vec<Block>
         Node::Bubble { child, align } => {
             let inner = build(mtm, child, width * 0.75 - 2.0 * BUBBLE_X, blocks);
             let size = NSSize::new(inner.size.width + 2.0 * BUBBLE_X, inner.size.height + 2.0 * BUBBLE_Y);
-            let b = rounded_box(
-                mtm,
-                NSRect::new(NSPoint::ZERO, size),
-                14.0,
-                &NSColor::labelColor().colorWithAlphaComponent(0.09),
-            );
+            let b = rounded_box(mtm, NSRect::new(NSPoint::ZERO, size), 14.0, &crate::panel::label_alpha(0.09));
             // NSBox content isn't flipped: place from the bottom.
             inner.view.setFrameOrigin(NSPoint::new(BUBBLE_X, BUBBLE_Y));
             b.addSubview(&inner.view);
@@ -360,8 +355,7 @@ fn code_view(mtm: MainThreadMarker, text: &str, width: f64) -> Built {
     });
     let h = fit.height.ceil();
     let size = NSSize::new(width, h + 2.0 * CODE_Y);
-    let b =
-        rounded_box(mtm, NSRect::new(NSPoint::ZERO, size), 8.0, &NSColor::labelColor().colorWithAlphaComponent(0.06));
+    let b = rounded_box(mtm, NSRect::new(NSPoint::ZERO, size), 8.0, &crate::panel::label_alpha(0.06));
     // NSBox content isn't flipped: place from the bottom.
     l.setFrame(NSRect::new(NSPoint::new(CODE_X, CODE_Y), NSSize::new(inner_w, h)));
     b.addSubview(&l);
@@ -378,7 +372,7 @@ fn text_view(mtm: MainThreadMarker, text: &str, style: TextStyle, align: Align, 
     let color = match style {
         TextStyle::Body => NSColor::labelColor(),
         // Softer than body text, for long reads.
-        TextStyle::Reading => NSColor::labelColor().colorWithAlphaComponent(chat_style().text_opacity),
+        TextStyle::Reading => crate::panel::label_alpha(chat_style().text_opacity),
         TextStyle::Secondary => NSColor::secondaryLabelColor(),
         TextStyle::Error => NSColor::systemRedColor(),
     };
