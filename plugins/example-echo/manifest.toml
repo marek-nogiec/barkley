@@ -1,4 +1,6 @@
 name = "Echo"
 keyword = "echo"
 run = "./run.sh"
+icon = "text.bubble"
+description = "Echoes what you type"
 timeout_ms = 1500

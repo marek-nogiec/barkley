@@ -1,4 +1,6 @@
 name = "Kill"
 keyword = "kill"
 run = "./run.sh"
+icon = "xmark.octagon"
+description = "Quit a process"
 timeout_ms = 1000

@@ -27,6 +27,13 @@ pub struct Manifest {
     pub keyword: Option<String>,
     /// Path to the executable, relative to the plugin folder.
     pub run: String,
+    /// Its icon in the plugin list (↓ on an empty input): an SF Symbol name,
+    /// or an image file in the plugin folder (a name with an extension).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// One line on what it does, under its name in the plugin list.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
     /// Also consulted when no other plugin produced results.
@@ -342,6 +349,21 @@ impl Plugin for ScriptPlugin {
 
     fn is_fallback(&self) -> bool {
         self.manifest.fallback
+    }
+
+    fn icon(&self) -> Option<Icon> {
+        let icon = self.manifest.icon.as_deref().filter(|i| !i.is_empty())?;
+        // SF Symbol names have dots too, but never an image extension.
+        let ext = Path::new(icon).extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+        Some(if ["png", "jpg", "jpeg", "pdf", "svg", "icns", "tiff"].contains(&ext.as_str()) {
+            Icon::File(self.dir.join(icon))
+        } else {
+            Icon::Symbol(icon.to_string())
+        })
+    }
+
+    fn description(&self) -> Option<&str> {
+        self.manifest.description.as_deref().filter(|d| !d.is_empty())
     }
 
     fn view(&self, req: &ViewRequest) -> View {

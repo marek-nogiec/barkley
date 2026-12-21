@@ -2,4 +2,6 @@ name = "Restart"
 # `restart bt`, `restart audio`, `restart wifi`, `restart network`. `restart` alone lists all four.
 keyword = "restart"
 run = "./barkley-restart"
+icon = "arrow.clockwise"
+description = "Restart Bluetooth, Wi-Fi, audio or network"
 timeout_ms = 500

@@ -41,6 +41,9 @@ pub enum Action {
         scope: String,
         submit: Option<String>,
     },
+    /// Pin the input to the plugin with this keyword (the app's own plugin
+    /// list; plugins can't send it).
+    Pin(String),
     Nothing,
 }
 
@@ -120,6 +123,14 @@ pub trait Plugin: Send + Sync {
     /// Consulted only when no other plugin produced results.
     fn is_fallback(&self) -> bool {
         false
+    }
+    /// Its icon in the plugin list.
+    fn icon(&self) -> Option<Icon> {
+        None
+    }
+    /// One line on what it does, for the plugin list.
+    fn description(&self) -> Option<&str> {
+        None
     }
     /// Answer one request with a view. Must return quickly; slow work goes in
     /// the background and shows up through `refresh_ms`.

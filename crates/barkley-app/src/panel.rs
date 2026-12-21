@@ -1165,6 +1165,7 @@ pub fn verb(item: &Item) -> Option<&str> {
         Action::Copy(_) => Some("Copy"),
         Action::Run { .. } => Some("Run"),
         Action::Enter { .. } => Some("Open"),
+        Action::Pin(_) => Some("Use"),
     }
 }
 

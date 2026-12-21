@@ -41,6 +41,9 @@ pub struct Ivars {
     /// When you picked an answer in a chat: the input stays locked and the
     /// pick marked until its reply arrives, and at least `CHOSEN_MIN`.
     answering: Cell<Option<Instant>>,
+    /// The plugin list is showing (↓ on an empty input): the arrows put the
+    /// highlighted plugin's keyword in the input without searching for it.
+    browsing: Cell<bool>,
     /// Logical visibility; the window stays on screen while it fades out.
     shown: Cell<bool>,
     /// Bumped on every show/hide so a stale fade-out can't close a reopened panel.
@@ -129,6 +132,8 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for Controller {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, _n: &NSNotification) {
+            // Typing leaves the plugin list for a normal search ("c " pins).
+            self.ivars().browsing.set(false);
             if self.pick_by_number() {
                 return;
             }
@@ -252,6 +257,7 @@ impl Controller {
             pin: RefCell::new(None),
             files: RefCell::new(Vec::new()),
             answering: Cell::new(None),
+            browsing: Cell::new(false),
             quote: RefCell::new(None),
             token: Arc::new(AtomicU64::new(0)),
         });
@@ -298,7 +304,13 @@ impl Controller {
         if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
             return false; // move the caret between lines
         }
-        if (cmd == sel!(insertTab:) || cmd == sel!(moveRight:)) && scoped && self.take_suggestion() {
+        let bare = !scoped && self.ivars().pin.borrow().is_none() && self.ivars().files.borrow().is_empty();
+        if self.ivars().browsing.get() && self.browse_command(cmd) {
+            // The plugin list handled it.
+        } else if cmd == sel!(moveDown:) && bare && self.ui().field.stringValue().length() == 0 {
+            // ↓ on a bare, empty input: the installed plugins.
+            self.show_plugins();
+        } else if (cmd == sel!(insertTab:) || cmd == sel!(moveRight:)) && scoped && self.take_suggestion() {
             // Tab or → on an empty input: the suggested message, to edit or send.
         } else if let Some(key) = key_name(cmd).filter(|k| self.view_wants_key(k)) {
             self.send_key(key);
@@ -369,6 +381,72 @@ impl Controller {
             return false;
         }
         true
+    }
+
+    /// The plugins you can pin, each with its keyword, the first highlighted
+    /// and its keyword in the input (not searched for yet).
+    fn show_plugins(&self) {
+        let dispatcher = self.ivars().dispatcher.borrow().clone();
+        let mut items: Vec<Item> = dispatcher
+            .plugins()
+            .iter()
+            .filter_map(|p| {
+                let keyword = p.keyword()?.to_string();
+                let about = p.description().map_or(String::new(), |d| format!(" · {d}"));
+                let mut item = Item::new(p.name(), format!("{keyword}{about}"), Action::Pin(keyword));
+                item.icon =
+                    Some(p.icon().unwrap_or_else(|| barkley_core::Icon::Symbol("puzzlepiece.extension".into())));
+                Some(item)
+            })
+            .collect();
+        items.sort_by_key(|it| it.title.to_lowercase());
+        if items.is_empty() {
+            return;
+        }
+        self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
+        self.set_view(View::list(items));
+        self.ivars().browsing.set(true);
+        self.browse_to(0);
+    }
+
+    /// In the plugin list: ↑/↓ move and fill in the keyword (↑ from the
+    /// first row leaves it); Enter and → pin the plugin. False: not ours.
+    fn browse_command(&self, cmd: Sel) -> bool {
+        let row = self.ui().table.selectedRow().max(0) as usize;
+        let n = self.ivars().items.borrow().len();
+        if cmd == sel!(moveDown:) {
+            self.browse_to((row + 1) % n.max(1));
+        } else if cmd == sel!(moveUp:) && row == 0 {
+            self.ivars().browsing.set(false);
+            self.set_field("");
+            self.query_changed();
+        } else if cmd == sel!(moveUp:) {
+            self.browse_to(row - 1);
+        } else if cmd == sel!(insertNewline:) || cmd == sel!(moveRight:) || cmd == sel!(insertTab:) {
+            self.run_row(row);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn browse_to(&self, row: usize) {
+        let keyword = match self.ivars().items.borrow().get(row).map(|it| &it.action) {
+            Some(Action::Pin(k)) => k.clone(),
+            _ => return,
+        };
+        self.select_row(row);
+        self.set_field(&keyword);
+        // Caret after it, so Space adds to it (and pins) instead of replacing it.
+        self.focus_field_at_end();
+    }
+
+    /// Pin the input to the plugin with `keyword`, showing its own view.
+    fn pin_keyword(&self, keyword: &str) {
+        self.ivars().browsing.set(false);
+        if self.try_pin(&format!("{keyword} ")) {
+            self.query_changed();
+        }
     }
 
     /// Replace the input's text, resizing the bar to fit.
@@ -826,6 +904,7 @@ impl Controller {
         if !self.ivars().shown.replace(false) {
             return;
         }
+        self.ivars().browsing.set(false);
         if self.ivars().answering.take().is_some() {
             ui.field.setEditable(true); // its reply may never come back here
         }
@@ -963,6 +1042,8 @@ impl Controller {
         }
         if let Action::Enter { plugin, scope, submit } = item.action {
             self.enter(plugin, scope, submit);
+        } else if let Action::Pin(keyword) = &item.action {
+            self.pin_keyword(keyword);
         } else if item.action != Action::Nothing {
             self.hide();
             let verb = crate::panel::verb(&item).unwrap_or("Run");
@@ -1013,6 +1094,20 @@ impl Controller {
         self.show();
         self.set_field(&query);
         self.query_changed();
+        // `BARKLEY_SMOKE_KEYS=down,down,enter`: the plugin list's keys, in order.
+        let keys = std::env::var("BARKLEY_SMOKE_KEYS").unwrap_or_default();
+        for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            let cmd = match key {
+                "up" => sel!(moveUp:),
+                "right" => sel!(moveRight:),
+                "enter" => sel!(insertNewline:),
+                _ => sel!(moveDown:),
+            };
+            if !(self.ivars().browsing.get() && self.browse_command(cmd)) && cmd == sel!(moveDown:) {
+                self.show_plugins();
+            }
+            eprintln!("smoke: key {key} → field={:?}", self.ui().field.stringValue().to_string());
+        }
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
                 let ui = c.ui();
@@ -1036,8 +1131,10 @@ impl Controller {
                 if let Ok(secs) = std::env::var("BARKLEY_SMOKE_ENTER") {
                     return c.smoke_enter(secs.parse().unwrap_or(10.0));
                 }
-                c.move_selection(1);
-                eprintln!("smoke: after down, selected={}", ui.table.selectedRow());
+                if std::env::var_os("BARKLEY_SMOKE_KEYS").is_none() {
+                    c.move_selection(1);
+                    eprintln!("smoke: after down, selected={}", ui.table.selectedRow());
+                }
                 if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
                     ui.snapshot(&path);
                 }

@@ -2,6 +2,8 @@ name = "Herdr"
 # `h` lists the Claude Code terminals of the Herdr app, grouped by space; Enter opens one to chat.
 keyword = "h"
 run = "./barkley-mini-herdr"
+icon = "terminal"
+description = "Chat with Claude Code in Herdr"
 # Keeps queued messages and background sends between requests.
 persistent = true
 # Each request runs several `hc` calls (and ↑ waits for Claude's input box), so
