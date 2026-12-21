@@ -4,6 +4,9 @@
 //! stream-json in and out, driven through the `claude-codes` crate), so it
 //! keeps going while the panel is hidden. `c` alone lists the conversations.
 //! Everything lives in this persistent plugin process; quitting Barkley ends them.
+//!
+//! The list also has the Claude desktop app's Code sessions, grouped by
+//! project like `h` (see `sessions`): open one to read it, send to continue it.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -12,11 +15,17 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod sessions;
+
+use std::collections::HashMap;
+
+use barkley_plugin::claude_code::{self, matches_words};
 use barkley_plugin::{Event, Item, Node, Speaker, Status, TextStyle, View, chat};
 use claude_codes::io::{
     ContentBlock, ContentDelta, ImageBlock, ImageSource, ImageSourceType, MediaType, StreamEvent, TextBlock,
 };
 use claude_codes::{ClaudeInput, ClaudeOutput, SyncClient};
+use sessions::{Desk, Live, Records, Seen};
 
 const SYSTEM_PROMPT: &str = "You are Claude, answering in Barkley, a small macOS launcher panel. \
 Be concise: short paragraphs and simple dash lists. Inline **bold**, *italic* and `code` render, \
@@ -27,24 +36,87 @@ const ICON: &str = "bubble.left.and.text.bubble.right";
 const NEW: &str = "new";
 /// How often the panel asks again while a reply is being written.
 const REFRESH_MS: u64 = 120;
+/// A desktop session's scope: `d:<its app id>`.
+const DESK: &str = "d:";
+/// A project header row's scope: `new:<project folder>`; the first submit
+/// starts a Claude Code session there, scoped `p:<n>`.
+const NEW_IN: &str = "new:";
+const STARTED: &str = "p:";
+/// Group of the quick questions (no project).
+const QUICK: &str = "Quick questions";
+/// Session rows per project, newest first: few in the whole list, so every
+/// recent project shows; more when you filter. Each reads its transcript's end.
+const ROWS_PER_PROJECT: usize = 2;
+const ROWS_PER_PROJECT_FILTERED: usize = 8;
+const MAX_SESSION_ROWS: usize = 16;
+
+/// Everything the plugin keeps between requests.
+#[derive(Default)]
+struct State {
+    convs: Vec<Arc<Conv>>,
+    records: Records,
+    /// Sessions Barkley has sent to, by scope (`d:…` or `p:…`).
+    lives: HashMap<String, Arc<Live>>,
+    seen: Seen,
+    next_id: u64,
+}
 
 fn main() {
-    let convs: Mutex<Vec<Arc<Conv>>> = Mutex::new(Vec::new());
-    let next_id = std::cell::Cell::new(1u64);
+    let state: Mutex<State> = Mutex::new(State::default());
     barkley_plugin::run_view(|req| {
-        let mut convs = lock(&convs);
+        let mut state = lock(&state);
+        let state = &mut *state;
+        let desks = state.records.load();
         let Some(scope) = req.scope.as_deref() else {
-            return View::list(list(&convs, &req.query)).placeholder("Ask Claude…");
+            return View::list(list(&state.convs, &desks, &state.lives, &state.seen, &req.query))
+                .placeholder("Ask Claude…");
         };
         // Dropped files ride in the message as "📎 path" lines (see `input`).
         let message = chat::with_files(req.query.trim(), &req.files);
         let text = message.as_str();
         let submit = req.event == Event::Submit && !text.is_empty();
+        if let Some(id) = scope.strip_prefix(DESK) {
+            return desk_view(state, &desks, id, scope, text, submit, req.event);
+        }
+        if let Some(dir) = scope.strip_prefix(NEW_IN) {
+            let project = sessions::project_name(dir);
+            if !submit {
+                return View::default()
+                    .above(Node::styled(format!("New chat in {project}."), TextStyle::Secondary))
+                    .placeholder(format!("Ask Claude in {project}…"));
+            }
+            state.next_id += 1;
+            let id = format!("{STARTED}{}", state.next_id);
+            let launch =
+                Launch::Session { cwd: dir.to_string(), resume: None, model: None, effort: None, permission: None };
+            let live = Live::start(launch, project.clone());
+            live.send(text.to_string());
+            state.lives.insert(id.clone(), Arc::clone(&live));
+            return sessions::view(None, Some(&live), &project, None).scope(id);
+        }
+        if scope.starts_with(STARTED) {
+            let Some(live) = state.lives.get(scope) else {
+                return View::default()
+                    .above(Node::styled("This chat has ended. Start a new one with c.", TextStyle::Error));
+            };
+            if submit {
+                live.send(text.to_string());
+            }
+            let path = live.transcript();
+            let view = sessions::view(path.as_deref(), Some(live), &live.project, None);
+            return match (req.event == Event::Recall).then(|| live.recall()).flatten() {
+                Some(text) => view.input(text),
+                None => view,
+            };
+        }
+        let convs = &mut state.convs;
+        let next_id = &mut state.next_id;
         if scope == NEW {
             if !submit {
                 return View::default().placeholder("Ask Claude…");
             }
-            let id = format!("c{}-{}", std::process::id(), next_id.replace(next_id.get() + 1));
+            *next_id += 1;
+            let id = format!("c{}-{}", std::process::id(), next_id);
             let conv = Conv::start(id.clone());
             conv.send(text.to_string());
             convs.push(Arc::clone(&conv));
@@ -66,6 +138,49 @@ fn main() {
                 .above(Node::styled("This conversation has ended. Start a new one with c.", TextStyle::Error)),
         }
     });
+}
+
+/// A desktop app session: read-only until you send something, then resumed
+/// here (unless the app is working on it right then).
+fn desk_view(state: &mut State, desks: &[Desk], id: &str, scope: &str, text: &str, submit: bool, event: Event) -> View {
+    let Some(desk) = desks.iter().find(|d| d.id == id) else {
+        return View::default()
+            .above(Node::styled("The Claude app no longer lists this session.", TextStyle::Error))
+            .placeholder("Type c to see the others.");
+    };
+    let path = desk.transcript();
+    let project = desk.project();
+    let mut refused = None;
+    let mut keep = None;
+    if submit {
+        let live = state.lives.get(scope).filter(|l| !l.failed());
+        if sessions::app_working(&path, live.map(|l| &**l)) {
+            refused = Some("The Claude app is working on this session: send this when it's done.");
+            keep = Some(text.to_string());
+        } else if !std::path::Path::new(&desk.cwd).is_dir() {
+            refused = Some("This session's folder is gone (a removed worktree?), so it can't continue here.");
+            keep = Some(text.to_string());
+        } else {
+            let live = match live {
+                Some(l) => Arc::clone(l),
+                None => {
+                    let l = Live::start(desk.launch(), project.clone());
+                    state.lives.insert(scope.to_string(), Arc::clone(&l));
+                    l
+                }
+            };
+            live.send(text.to_string());
+        }
+    }
+    let live = state.lives.get(scope);
+    // Looked at: its activity so far is read.
+    state.seen.insert(desk.id.clone(), desk.activity);
+    let view = sessions::view(Some(&path), live.map(|l| &**l), &project, refused);
+    let recalled = (event == Event::Recall).then(|| live.and_then(|l| l.recall())).flatten();
+    match recalled.or(keep) {
+        Some(text) => view.input(text),
+        None => view,
+    }
 }
 
 /// What Claude gets for a message: its text, with attached images as images
@@ -113,18 +228,111 @@ fn attachment(path: &str) -> Result<ContentBlock, String> {
     })
 }
 
-/// `c` alone: the conversations, newest first. `c <text>`: a row that asks
-/// it, then the conversations containing it (case-insensitive).
-fn list(convs: &[Arc<Conv>], query: &str) -> Vec<Item> {
+/// `c` alone: quick questions, then sessions grouped by project (the Claude
+/// app's and those started here), each project led by a row that starts a
+/// new chat there. `c <text>`: a row that asks it, then the quick questions
+/// containing it and the sessions whose title and project have every word.
+fn list(
+    convs: &[Arc<Conv>],
+    desks: &[Desk],
+    lives: &HashMap<String, Arc<Live>>,
+    seen: &Seen,
+    query: &str,
+) -> Vec<Item> {
     let query = query.trim();
-    if query.is_empty() && convs.is_empty() {
+    if query.is_empty() && convs.is_empty() && desks.is_empty() && lives.is_empty() {
         return vec![Item::new("Ask Claude").subtitle("Type your question").symbol("sparkle")];
     }
     let ask = (!query.is_empty())
         .then(|| Item::new(query).subtitle("Ask Claude").symbol("sparkle").verb("Ask").enter_and_submit(NEW, query));
     let needle = query.to_lowercase();
-    let matching = convs.iter().rev().filter(|c| needle.is_empty() || c.contains(&needle)).map(|c| c.row());
-    ask.into_iter().chain(matching).collect()
+    let quick = convs.iter().rev().filter(|c| needle.is_empty() || c.contains(&needle)).map(|c| c.row().group(QUICK));
+    let mut out: Vec<Item> = ask.into_iter().chain(quick).collect();
+    out.extend(session_rows(desks, lives, seen, &needle));
+    out
+}
+
+/// One session row before it's built: enough to sort, group and filter.
+struct Row<'a> {
+    project: String,
+    folder: String,
+    title: String,
+    activity: u64,
+    scope: String,
+    path: Option<std::path::PathBuf>,
+    live: Option<&'a Live>,
+    desk: Option<&'a Desk>,
+}
+
+fn session_rows(desks: &[Desk], lives: &HashMap<String, Arc<Live>>, seen: &Seen, needle: &str) -> Vec<Item> {
+    let mut rows: Vec<Row> = desks
+        .iter()
+        .map(|d| {
+            let path = d.transcript();
+            let scope = format!("{DESK}{}", d.id);
+            Row {
+                project: d.project(),
+                folder: d.origin.clone(),
+                title: d.title.clone(),
+                activity: d.activity.max(sessions::modified_ms(&path)),
+                live: lives.get(&scope).map(|l| &**l),
+                scope,
+                path: Some(path),
+                desk: Some(d),
+            }
+        })
+        .collect();
+    // Chats started here from a project's row.
+    rows.extend(lives.iter().filter(|(scope, _)| scope.starts_with(STARTED)).map(|(scope, l)| {
+        let path = l.transcript();
+        let named = path.as_deref().and_then(|p| claude_code::Transcript::read(p, 256 * 1024).title);
+        Row {
+            project: l.project.clone(),
+            folder: l.cwd.clone(),
+            title: named.or_else(|| l.first_message()).unwrap_or_else(|| "New chat".into()),
+            activity: path.as_deref().map_or(l.created, sessions::modified_ms).max(l.created),
+            scope: scope.clone(),
+            path,
+            live: Some(&**l),
+            desk: None,
+        }
+    }));
+    rows.retain(|r| matches_words(needle, &format!("{} {}", r.title, r.project).to_lowercase()));
+    // Projects by their latest session, sessions newest first.
+    let mut latest: HashMap<String, u64> = HashMap::new();
+    for r in &rows {
+        let at = latest.entry(r.project.clone()).or_default();
+        *at = (*at).max(r.activity);
+    }
+    rows.sort_by_key(|r| (std::cmp::Reverse(latest[&r.project]), r.project.clone(), std::cmp::Reverse(r.activity)));
+    let per_project = if needle.is_empty() { ROWS_PER_PROJECT } else { ROWS_PER_PROJECT_FILTERED };
+    let mut shown: HashMap<String, usize> = HashMap::new();
+    rows.retain(|r| {
+        let n = shown.entry(r.project.clone()).or_default();
+        *n += 1;
+        *n <= per_project
+    });
+    rows.truncate(MAX_SESSION_ROWS);
+    let mut out: Vec<Item> = Vec::new();
+    for r in rows {
+        if !out.iter().any(|i| i.group.as_deref() == Some(r.project.as_str())) {
+            out.push(
+                Item::new(&r.project).header_of(&r.project).verb("New chat").enter(format!("{NEW_IN}{}", r.folder)),
+            );
+        }
+        let unseen = r.desk.is_some_and(|d| sessions::unseen(d, seen));
+        let status = sessions::status(r.path.as_deref(), r.live, unseen, r.desk.is_some_and(|d| d.error));
+        let summary = r.path.as_deref().map(sessions::summary).unwrap_or_default();
+        out.push(
+            Item::new(one_line(&r.title))
+                .subtitle(one_line(&summary))
+                .status(status)
+                .verb("Open")
+                .group(&r.project)
+                .enter(&r.scope),
+        );
+    }
+    out
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -189,7 +397,7 @@ impl Conv {
         let conv = Arc::new(Self { id, state: Mutex::new(Transcript::default()), wake });
         let worker = Arc::clone(&conv);
         std::thread::spawn(move || {
-            let (mut client, stderr) = match spawn_claude() {
+            let (mut client, stderr) = match spawn_claude(&Launch::Quick) {
                 Ok(c) => c,
                 Err(e) => return worker.fail(e),
             };
@@ -438,15 +646,42 @@ fn one_line(s: &str) -> String {
     s.replace("**", "").replace(['*', '`'], "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What a `claude` process is for.
+pub enum Launch {
+    /// A quick question: web tools only, nothing saved, outside any project.
+    Quick,
+    /// A Claude Code session in `cwd`, saved like any other: a new one, or
+    /// `resume` (its id) with the settings it had.
+    Session {
+        cwd: String,
+        resume: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        permission: Option<String>,
+    },
+}
+
 /// Start `claude` for one conversation. Also returns its last stderr line, for errors.
-fn spawn_claude() -> Result<(SyncClient, Arc<Mutex<String>>), String> {
+fn spawn_claude(launch: &Launch) -> Result<(SyncClient, Arc<Mutex<String>>), String> {
     let env = |k: &str, default: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or(default.into());
     let bin = claude_bin().ok_or("Claude Code (claude) not found. Install it, or set BARKLEY_CLAUDE_BIN.")?;
-    let tools = env("BARKLEY_CLAUDE_TOOLS", "WebSearch,WebFetch");
     let mut cmd = Command::new(&bin);
     cmd.args(["--print", "--verbose", "--output-format", "stream-json", "--input-format", "stream-json"])
-        .arg("--include-partial-messages")
-        .args(["--model", &env("BARKLEY_CLAUDE_MODEL", "sonnet")])
+        .arg("--include-partial-messages");
+    if let Launch::Session { cwd, resume, model, effort, permission } = launch {
+        // Claude Code's own setup for that folder: its tools, MCP servers and CLAUDE.md.
+        cmd.current_dir(cwd);
+        for (flag, value) in
+            [("--resume", resume), ("--model", model), ("--effort", effort), ("--permission-mode", permission)]
+        {
+            if let Some(v) = value {
+                cmd.args([flag, v]);
+            }
+        }
+        return start(cmd, &bin);
+    }
+    let tools = env("BARKLEY_CLAUDE_TOOLS", "WebSearch,WebFetch");
+    cmd.args(["--model", &env("BARKLEY_CLAUDE_MODEL", "sonnet")])
         .args(["--effort", &env("BARKLEY_CLAUDE_EFFORT", "medium")])
         // Web search and fetch only (allowed up front: `--print` can't ask), no MCP
         // servers, nothing saved to `claude --resume`. BARKLEY_CLAUDE_TOOLS widens it.
@@ -462,6 +697,10 @@ fn spawn_claude() -> Result<(SyncClient, Arc<Mutex<String>>), String> {
     if let Some(home) = std::env::var_os("HOME") {
         cmd.current_dir(home);
     }
+    start(cmd, &bin)
+}
+
+fn start(mut cmd: Command, bin: &std::path::Path) -> Result<(SyncClient, Arc<Mutex<String>>), String> {
     // When Barkley itself was started from inside Claude Code.
     for k in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION"] {
         cmd.env_remove(k);
@@ -510,6 +749,45 @@ fn claude_bin() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The list with no desktop sessions.
+    fn quick_list(convs: &[Arc<Conv>], query: &str) -> Vec<Item> {
+        list(convs, &[], &HashMap::new(), &Seen::new(), query)
+    }
+
+    #[test]
+    fn sessions_group_by_project_behind_a_new_chat_row() {
+        let desk = |id: &str, origin: &str, title: &str, at: u64| Desk {
+            id: id.into(),
+            cli_id: format!("cli-{id}"),
+            cwd: origin.into(),
+            origin: origin.into(),
+            title: title.into(),
+            activity: at,
+            focused: at,
+            error: false,
+            model: None,
+            effort: None,
+            permission: None,
+        };
+        let desks = [
+            desk("a", "/w/shop", "Cart fix", 30),
+            desk("b", "/w/site", "Hero copy", 20),
+            desk("c", "/w/shop", "Order mail", 10),
+        ];
+        let rows = list(&[], &desks, &HashMap::new(), &Seen::new(), "");
+        let titles: Vec<(&str, bool)> = rows.iter().map(|r| (r.title.as_str(), r.header)).collect();
+        assert_eq!(
+            titles,
+            [("shop", true), ("Cart fix", false), ("Order mail", false), ("site", true), ("Hero copy", false)]
+        );
+        assert!(matches!(&rows[0].action, Some(barkley_plugin::Action::Enter { scope, .. }) if scope == "new:/w/shop"));
+        assert!(matches!(&rows[1].action, Some(barkley_plugin::Action::Enter { scope, .. }) if scope == "d:a"));
+        // Every word must match the title or project.
+        let rows = list(&[], &desks, &HashMap::new(), &Seen::new(), "shop mail");
+        let found: Vec<&str> = rows.iter().filter(|r| !r.header).map(|r| r.title.as_str()).collect();
+        assert_eq!(found, ["shop mail", "Order mail"]);
+    }
+
     fn conv(id: &str, messages: &[(Role, &str)], pending: usize) -> Arc<Conv> {
         let (wake, _rx) = mpsc::channel();
         let transcript = Transcript {
@@ -555,7 +833,7 @@ mod tests {
 
     #[test]
     fn question_offers_a_new_chat() {
-        let items = list(&[], " why is the sky blue ");
+        let items = quick_list(&[], " why is the sky blue ");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "why is the sky blue");
         assert_eq!(
@@ -568,7 +846,7 @@ mod tests {
     fn bare_keyword_lists_conversations_newest_first() {
         let a = conv("a", &[(Role::User, "first q"), (Role::Assistant, "\n**answer** `one`\nmore")], 0);
         let b = conv("b", &[(Role::User, "second\nq")], 1);
-        let items = list(&[a, b], "");
+        let items = quick_list(&[a, b], "");
         let rows: Vec<_> = items.iter().map(|i| (i.title.as_str(), i.subtitle.as_str(), i.status)).collect();
         assert_eq!(rows, [("second q", "", Some(Status::Running)), ("first q", "answer one", Some(Status::Idle))]);
         assert_eq!(items[1].action, Some(barkley_plugin::Action::Enter { scope: "a".into(), submit: None }));
@@ -578,7 +856,8 @@ mod tests {
     fn query_filters_conversations_case_insensitively() {
         let a = conv("a", &[(Role::User, "Rust lifetimes"), (Role::Assistant, "They track borrows")], 0);
         let b = conv("b", &[(Role::User, "capital of France")], 0);
-        let titles = |q| list(&[Arc::clone(&a), Arc::clone(&b)], q).into_iter().map(|i| i.title).collect::<Vec<_>>();
+        let titles =
+            |q| quick_list(&[Arc::clone(&a), Arc::clone(&b)], q).into_iter().map(|i| i.title).collect::<Vec<_>>();
         assert_eq!(titles("BORROW"), ["BORROW", "Rust lifetimes"]);
         assert_eq!(titles("france"), ["france", "capital of France"]);
         assert_eq!(titles("zzz"), ["zzz"]);
@@ -587,7 +866,7 @@ mod tests {
 
     #[test]
     fn no_conversations_shows_a_hint() {
-        let items = list(&[], "");
+        let items = quick_list(&[], "");
         assert_eq!(items[0].title, "Ask Claude");
         assert!(items[0].action.is_none());
     }

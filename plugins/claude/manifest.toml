@@ -4,6 +4,8 @@ keyword = "c"
 run = "./barkley-claude"
 # Conversations live in this process, so it must stay running.
 persistent = true
+# The first `c` reads the Claude app's session records (hundreds of files).
+timeout_ms = 5000
 
 # Talks to the Claude Code CLI (`claude`), signed in with your own account.
 # Override in config.toml, e.g.:
@@ -12,3 +14,4 @@ persistent = true
 # BARKLEY_CLAUDE_EFFORT = "low"      # default "medium"
 # BARKLEY_CLAUDE_FAST = "1"          # fast mode, where the model supports it (Opus)
 # BARKLEY_CLAUDE_BIN = "/path/to/claude"
+# BARKLEY_CLAUDE_DESKTOP_DIR = "/path/to/claude-code-sessions"  # the Claude app's session records

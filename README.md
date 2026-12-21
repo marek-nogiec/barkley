@@ -129,8 +129,17 @@ CLI (`claude`), so it uses your own Claude sign-in and needs no API key. Each co
 `claude` process that can search and read the web (no other tools), with nothing saved to
 `claude --resume`. They end when Barkley quits.
 
+`c` alone also lists the Claude desktop app's Code sessions (not archived ones), grouped by project
+like `h`: projects by their latest session, two sessions each (more when you type), every word you
+type matching the title or project. The dot says working (here or in the app), failed, or a reply
+you haven't seen. Enter opens one read-only, from its transcript. Sending a message continues it:
+Barkley runs `claude --resume` in the session's folder with its model, effort and permission mode,
+and the turn goes into the same transcript, so the app shows it once it reloads that session.
+Barkley won't send while the app is working on that session. A project's name is a row too: Enter
+on it starts a new Claude Code session in that folder with your first message.
+
 In a conversation, Enter sends, ⌫ on an empty field goes back to the list, Esc hides. Change the
-model or effort in config.toml:
+model or effort of quick questions in config.toml:
 
 ```toml
 [plugin.claude.env]
