@@ -410,6 +410,11 @@ pub struct Item {
     /// agent's state. Barkley picks the colours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// This row is its `group`'s header: drawn as the group name, but it can
+    /// be selected and run like any row (e.g. "new chat in this project").
+    /// It stays first in its group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub header: bool,
 }
 
 /// What a row's status dot says.
@@ -480,6 +485,13 @@ impl Item {
 
     pub fn group(mut self, g: impl Into<String>) -> Self {
         self.group = Some(g.into());
+        self
+    }
+
+    /// Make this row the header of group `g` (see [`Item::header`]).
+    pub fn header_of(mut self, g: impl Into<String>) -> Self {
+        self.group = Some(g.into());
+        self.header = true;
         self
     }
 

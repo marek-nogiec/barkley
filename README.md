@@ -144,7 +144,8 @@ BARKLEY_CLAUDE_TOOLS = "WebSearch,WebFetch,Read"  # tools it may use without ask
 
 `h` lists the Claude Code terminals of the Herdr app, grouped by space (project) in the app's
 order, with a status dot (working, waiting on you, done). Typing filters them by title and
-space. Enter opens one: the conversation shows as a chat, refreshed while Claude works, and Enter
+space. A space's name is a row too: Enter on it starts a fresh Claude in a new tab of that space
+(in its folder, without switching Herdr's window to it) and opens it here. Enter on a chat opens it: the conversation shows as a chat, refreshed while Claude works, and Enter
 sends what you type with `hc send`. What you send while Claude works goes straight to Claude
 Code, which queues it until the turn ends, so the queue doesn't depend on Barkley. ↑ or ⌫ in the
 empty input takes queued messages back to edit: Barkley presses ↑ in Claude's terminal, reads
@@ -239,6 +240,7 @@ from inside the plugin folder, and reads JSON from stdout:
 | `verb` | Label next to ↩ on the selected row (default: Open / Copy / Run). |
 | `tag` | Short label at the right edge, e.g. "Current". |
 | `group` | Rows with the same group sit together under a header with its name, e.g. a project. Groups keep the order they first appear in. |
+| `header` | `true`: this row is its `group`'s header. It looks like the group name, but you can select it and press Enter, e.g. to start something new in that project. It stays first in its group. |
 | `status` | A coloured dot in the icon column (on the icon's corner if there is one): `idle` grey, `running` green and pulsing, `waiting` orange (needs you), `done` blue, `error` red. |
 
 A non-zero exit, invalid JSON or a timeout shows a red error row, and the process group gets killed

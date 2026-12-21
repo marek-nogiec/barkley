@@ -895,7 +895,9 @@ impl Controller {
         if let Some(row) = keep {
             self.select_row(row);
         } else if n > 0 && self.ivars().scope.borrow().is_none() {
-            self.select_row(0);
+            // The first real row, not a group's header row above it.
+            let first = self.ivars().items.borrow().iter().position(|it| !it.header).unwrap_or(0);
+            self.select_row(first);
         }
         if n > 0 && was_empty && self.ivars().shown.get() {
             ui.cascade_rows();

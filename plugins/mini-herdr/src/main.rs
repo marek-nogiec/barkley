@@ -62,7 +62,13 @@ fn main() {
     // Finished chats you've opened here: no longer "done" (blue) in the list.
     // Herdr only clears that when you focus the terminal in its window.
     let mut seen: HashSet<String> = HashSet::new();
+    // Chats just started from a project's header row: terminal → (project,
+    // when), until Herdr lists them as Claude.
+    let mut starting: HashMap<String, (String, Instant)> = HashMap::new();
     barkley_plugin::run_view(|req| {
+        if let Some(project) = req.scope.as_deref().and_then(|s| s.strip_prefix(NEW_IN)) {
+            return start_chat(project, &mut starting);
+        }
         let mut chats = match load_chats() {
             Ok(c) => c,
             Err(e) => {
@@ -74,6 +80,13 @@ fn main() {
             return View::list(list(&chats, &req.query)).placeholder("Filter chats…");
         };
         let Some(chat) = chats.into_iter().find(|c| c.terminal == terminal) else {
+            if let Some((project, _)) = starting.get(terminal).filter(|(_, at)| at.elapsed() < START_WAIT) {
+                return View::default()
+                    .above(Node::spinner(Some(&format!("Starting Claude in {project}…"))))
+                    .placeholder("Reply…")
+                    .input(req.query.clone())
+                    .refresh_ms(500);
+            }
             return View::default()
                 .above(Node::styled("This chat has ended. Type h to see the others.", TextStyle::Error))
                 .placeholder("Reply…");
@@ -349,6 +362,8 @@ fn sort_by_activity(chats: &mut [Chat], last_active: impl Fn(&Chat) -> Option<Sy
 #[derive(Debug, Default)]
 struct AppLayout {
     spaces: Vec<String>,
+    /// Space name → its id and folder (for `tab.new`).
+    space_ids: HashMap<String, (String, Option<String>)>,
     names: HashMap<String, String>,
 }
 
@@ -362,6 +377,10 @@ impl AppLayout {
         let mut layout = AppLayout::default();
         for space in ls["spaces"].as_array().into_iter().flatten() {
             layout.spaces.extend(space["name"].as_str().map(str::to_string));
+            if let (Some(name), Some(id)) = (space["name"].as_str(), space["id"].as_str()) {
+                let folder = space["folder"].as_str().map(str::to_string);
+                layout.space_ids.entry(name.to_string()).or_insert_with(|| (id.to_string(), folder));
+            }
             let terminals =
                 space["tabs"].as_array().into_iter().flatten().flat_map(|t| t["terminals"].as_array()).flatten();
             for t in terminals {
@@ -429,7 +448,7 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
         return vec![Item::new("No Claude chats in Herdr").subtitle("Start Claude in a Herdr terminal").symbol(ICON)];
     }
     let needle = query.to_lowercase();
-    chats
+    let rows: Vec<Item> = chats
         .iter()
         .map(|c| (c, Transcript::read(c.session.as_ref(), 256 * 1024)))
         .filter(|(c, t)| matches_words(&needle, &format!("{} {}", c.title(t), c.project).to_lowercase()))
@@ -448,7 +467,56 @@ fn list(chats: &[Chat], query: &str) -> Vec<Item> {
                 .group(&c.project)
                 .enter(&c.terminal)
         })
-        .collect()
+        .collect();
+    // Each project's header is a row too: Enter starts a fresh Claude there.
+    let mut out = Vec::with_capacity(rows.len() + 4);
+    for row in rows {
+        if row.group.is_some() && out.iter().all(|r: &Item| r.group != row.group) {
+            let project = row.group.clone().unwrap_or_default();
+            out.push(Item::new(&project).header_of(&project).verb("New chat").enter(format!("{NEW_IN}{project}")));
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// A project header row's scope: `new:<space name>`.
+const NEW_IN: &str = "new:";
+/// How long a just-started chat may take to show up as Claude in Herdr.
+const START_WAIT: Duration = Duration::from_secs(60);
+
+/// Start Claude in a new tab of the Herdr space `project` (in the background,
+/// so the window keeps showing what it did), then move the chat there.
+fn start_chat(project: &str, starting: &mut HashMap<String, (String, Instant)>) -> View {
+    let failed = |e: String| {
+        View::default()
+            .above(Node::styled(format!("Couldn't start Claude in {project}: {e}"), TextStyle::Error))
+            .placeholder("Type h to see the chats.")
+    };
+    let layout = AppLayout::load();
+    let Some((space, folder)) = layout.space_ids.get(project) else {
+        return failed("Herdr has no space by that name.".into());
+    };
+    // Without a folder, Herdr would use the focused terminal's, maybe another project's.
+    let mut args = vec!["do", "tab.new", "--space", space, "--argv", r#"["claude"]"#, "--focus", "false"];
+    if let Some(folder) = folder {
+        args.extend(["--folder", folder]);
+    }
+    match run_json("herdr-app", &args) {
+        Ok(made) => match made["terminal"].as_str() {
+            Some(terminal) => {
+                starting.retain(|_, (_, at)| at.elapsed() < START_WAIT);
+                starting.insert(terminal.to_string(), (project.to_string(), Instant::now()));
+                View::default()
+                    .above(Node::spinner(Some(&format!("Starting Claude in {project}…"))))
+                    .placeholder("Reply…")
+                    .scope(terminal)
+                    .refresh_ms(500)
+            }
+            None => failed("Herdr didn't say which terminal it made.".into()),
+        },
+        Err(e) => failed(e),
+    }
 }
 
 fn capitalized(s: &str) -> String {
@@ -1101,6 +1169,26 @@ fn home() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chat rows of `list`, without the projects' header rows.
+    fn chat_rows(chats: &[Chat], query: &str) -> Vec<Item> {
+        list(chats, query).into_iter().filter(|r| !r.header).collect()
+    }
+
+    #[test]
+    fn each_project_leads_with_a_header_row_that_starts_a_chat() {
+        let chats = [
+            chat("t1", "barkley", "idle", Some("A")),
+            chat("t2", "barkley", "idle", Some("B")),
+            chat("t3", "notes", "idle", Some("C")),
+        ];
+        let rows = list(&chats, "");
+        let headers: Vec<&str> = rows.iter().filter(|r| r.header).map(|r| r.title.as_str()).collect();
+        assert_eq!(headers, ["barkley", "notes"]);
+        assert!(rows[0].header && !rows[1].header && rows[3].header);
+        assert!(matches!(&rows[0].action,
+            Some(barkley_plugin::Action::Enter { scope, submit: None }) if scope == "new:barkley"));
+    }
     use serde_json::json;
 
     fn ls() -> Value {
@@ -1169,7 +1257,7 @@ mod tests {
         let get = |_: &str| Some(json!({"status": {"state": "working", "msg": "Run the tests"}}));
         let got = chats(&ls(), &AppLayout::default(), get);
         assert_eq!(got[0].step.as_deref(), Some("Run the tests"));
-        let row = &list(&got[..1], "")[0];
+        let row = &chat_rows(&got[..1], "")[0];
         assert_eq!(row.subtitle, "Run the tests");
         let idle = |_: &str| Some(json!({"status": {"state": "idle", "msg": "old step"}}));
         assert_eq!(chats(&ls(), &AppLayout::default(), idle)[0].step, None);
@@ -1268,7 +1356,7 @@ mod tests {
 
     #[test]
     fn rows_carry_group_status_and_enter_the_terminal() {
-        let rows = list(&[chat("w2:p1", "barkley", "blocked", Some("Fix tests"))], "");
+        let rows = chat_rows(&[chat("w2:p1", "barkley", "blocked", Some("Fix tests"))], "");
         assert_eq!(rows[0].title, "Fix tests");
         assert_eq!(rows[0].group.as_deref(), Some("barkley"));
         assert_eq!(rows[0].status, Some(Status::Waiting));
@@ -1279,8 +1367,8 @@ mod tests {
     #[test]
     fn query_filters_by_title_or_project() {
         let chats = [chat("a", "barkley", "idle", Some("Fix tests")), chat("b", "home", "idle", Some("Notes"))];
-        assert_eq!(list(&chats, "BARK").len(), 1);
-        assert_eq!(list(&chats, "notes")[0].title, "Notes");
+        assert_eq!(chat_rows(&chats, "BARK").len(), 1);
+        assert_eq!(chat_rows(&chats, "notes")[0].title, "Notes");
     }
 
     #[test]
