@@ -195,7 +195,7 @@ impl Chip {
         bg.setBoxType(NSBoxType::Custom);
         bg.setBorderWidth(0.0);
         bg.setCornerRadius(8.0);
-        bg.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.09));
+        bg.setFillColor(&crate::panel::label_alpha(0.09));
         bg.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         chip.addSubview(&bg);
 
