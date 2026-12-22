@@ -36,6 +36,9 @@ dir = "~/Library/Application Support/Barkley/plugins"
 #
 # [plugin.audio]
 # enabled = false
+#
+# [plugin.claude]
+# restore = false               # true: reopening the panel returns to where you were in it
 "##;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -63,6 +66,8 @@ pub struct HotkeySettings {
 pub struct PluginOverride {
     pub keyword: Option<String>,
     pub enabled: Option<bool>,
+    /// Reopening the panel returns to where you were in this plugin.
+    pub restore: Option<bool>,
     /// Merged over the manifest's `[env]`.
     pub env: BTreeMap<String, String>,
 }

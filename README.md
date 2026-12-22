@@ -104,7 +104,14 @@ env = { BARKLEY_SEARCH_URL = "https://duckduckgo.com/?q={query}", BARKLEY_SEARCH
 
 [plugin.audio]
 enabled = false
+
+[plugin.claude]
+restore = false            # start over when the panel reopens instead of returning to the open chat
 ```
+
+Reopening the panel starts over: in `default_plugin`, or in plain search without one. In a plugin with
+`restore = true` it returns to where you were instead: the same page or chat, search and unsent text.
+Claude and Herdr have it on; set it for any plugin here.
 
 A folder in your plugins dir with the same name as a bundled plugin replaces the bundled one.
 
@@ -269,6 +276,7 @@ description = "Says hello"  # optional; one line under its name in the plugin li
 timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched
 persistent = false   # optional; see "Persistent mode"
+restore = false      # optional; true = reopening the panel returns to where you were in this plugin
 max_results = 9      # optional; the most rows a search by its keyword shows, default 9 (a long list scrolls)
 [[modes]]            # optional, see "Modes"
 keyword = "l"
@@ -396,7 +404,7 @@ Every step in is a pill: the plugin, its modes, then each row you opened. With m
 sit on their own line above the input.
 
 **Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
-leave (← or ⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing
+leave (← or ⌫ on an empty input, or hiding the panel, unless the plugin has `restore = true`), each request carries `"scope": "c1"`: typing
 sends `"event": "query"` and Enter, with no row selected, `"event": "submit"`. The row's title becomes
 a pill. A row in a scope can open another one; stepping back returns to the first. `"submit": "text"`
 on the action sends that text straight away. A view's `scope` moves the input to another scope, e.g.

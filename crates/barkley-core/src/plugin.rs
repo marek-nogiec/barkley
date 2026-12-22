@@ -164,6 +164,10 @@ pub trait Plugin: Send + Sync {
     fn description(&self) -> Option<&str> {
         None
     }
+    /// Reopening the panel returns to where you were in it.
+    fn restore(&self) -> bool {
+        false
+    }
     /// Its parts with their own trigger.
     fn modes(&self) -> &[Mode] {
         &[]

@@ -6,6 +6,8 @@ icon = "terminal"
 description = "Chat with Claude Code in Herdr"
 # Keeps queued messages and background sends between requests.
 persistent = true
+# Reopening the panel returns to the open chat.
+restore = true
 # Each request runs several `hc` calls (and ↑ waits for Claude's input box), so
 # allow more than the default; a timeout kills the process and its state.
 timeout_ms = 8000
