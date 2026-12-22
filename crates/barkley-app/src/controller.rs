@@ -62,6 +62,8 @@ pub struct Ivars {
     files: RefCell<Vec<String>>,
     /// Bumped on every request; answers and refreshes for older tokens are dropped.
     token: Arc<AtomicU64>,
+    /// The last token whose answer was shown; behind `token` while one is on its way.
+    answered: Cell<u64>,
 }
 
 /// The keyword the input is pinned to (shown as a pill): text goes to its
@@ -275,6 +277,7 @@ impl Controller {
             browsing: Cell::new(false),
             quote: RefCell::new(None),
             token: Arc::new(AtomicU64::new(0)),
+            answered: Cell::new(0),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         this.reload();
@@ -689,6 +692,7 @@ impl Controller {
             self.ui().field.setEditable(true);
             self.focus_field_at_end();
         }
+        self.ivars().answered.set(token);
         if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scopes.borrow_mut().last_mut()) {
             scope.id = new.clone();
         }
@@ -945,31 +949,72 @@ impl Controller {
         if self.ivars().ui.get().is_none() {
             return; // Not finished launching yet.
         }
-        // A scope's plugin keeps working while hidden; reopening shows its list.
-        self.leave_scope();
-        let ui = self.ui();
-        // An empty panel opens in the default plugin, if there is one.
+        if self.restores() {
+            self.open();
+            self.focus_field_at_end();
+            return self.catch_up();
+        }
+        self.start_over();
+        self.open();
+        self.query_changed();
+    }
+
+    /// Whether the plugin the input is in returns to where you were (`restore`
+    /// in its manifest or config.toml).
+    fn restores(&self) -> bool {
+        let dispatcher = self.ivars().dispatcher.borrow();
+        if let Some((plugin, _)) = self.scope_ids() {
+            return dispatcher.plugin(&plugin).is_some_and(|p| p.restore());
+        }
+        let pin = self.ivars().pin.borrow();
+        pin.as_ref().and_then(|p| dispatcher.by_keyword(&p.keyword)).is_some_and(|p| p.restore())
+    }
+
+    /// Refresh what was showing when the panel hid.
+    fn catch_up(&self) {
+        if self.ivars().answered.get() != self.ivars().token.load(Ordering::SeqCst) {
+            return; // An answer (say, to a message just sent) is still coming; don't drop it.
+        }
+        match self.scope_ids() {
+            Some((plugin, scope)) => self.request(Source::Scoped {
+                plugin,
+                scope,
+                event: Event::Refresh,
+                text: self.ui().field.stringValue().to_string(),
+                files: Vec::new(),
+                key: None,
+            }),
+            None => self.query_changed(),
+        }
+    }
+
+    /// Empty the panel: into the default plugin, or plain search without one.
+    fn start_over(&self) {
+        self.reset_chat();
+        self.set_pin(None);
+        self.set_field("");
+        self.set_view(View::default());
         // (Not in smoke runs: their query names the plugin itself.)
-        let smoke = std::env::var_os("BARKLEY_SMOKE").is_some();
-        if !smoke && self.ivars().pin.borrow().is_none() && ui.field.stringValue().length() == 0 {
+        if std::env::var_os("BARKLEY_SMOKE").is_none() {
             let keyword = self.ivars().settings.borrow().default_plugin.clone();
             let label = self.ivars().dispatcher.borrow().by_keyword(&keyword).map(|p| p.name().to_string());
             if let Some(label) = label.filter(|_| !keyword.is_empty()) {
                 self.set_pin(Some(Pin::new(keyword, label)));
             }
         }
+    }
+
+    /// Put the panel on screen as it is, its text selected.
+    fn open(&self) {
+        let ui = self.ui();
         let started = Instant::now();
         self.ivars().shown.set(true);
         self.ivars().visibility.set(self.ivars().visibility.get() + 1);
         ui.position(self.mtm());
         ui.present();
         ui.panel.makeFirstResponder(Some(&ui.field));
-        // Keep the last query, selected, so typing replaces it.
         unsafe { ui.field.selectText(None) };
         eprintln!("barkley: panel shown in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
-        if ui.field.stringValue().length() == 0 {
-            self.query_changed();
-        }
     }
 
     fn hide(&self) {
@@ -982,7 +1027,11 @@ impl Controller {
             ui.field.setEditable(true); // its reply may never come back here
         }
         self.ivars().command_held.set(false);
-        self.ivars().token.fetch_add(1, Ordering::SeqCst); // stop refreshing
+        // Drop what's on its way, unless you'll come back to it. (Refreshing
+        // stops by itself: `view_ready` asks for no more while hidden.)
+        if !self.restores() {
+            self.ivars().token.fetch_add(1, Ordering::SeqCst);
+        }
         let token = self.ivars().visibility.get() + 1;
         self.ivars().visibility.set(token);
         ui.dismiss(move || {
@@ -1132,7 +1181,7 @@ impl Controller {
         self.reset_chat();
         self.set_pin(None);
         if !self.ivars().shown.get() {
-            self.show();
+            self.open(); // with the query that failed
         }
         self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
         self.set_view(View::error(format!("{what} failed"), detail));
@@ -1206,6 +1255,9 @@ impl Controller {
                 if let Ok(secs) = std::env::var("BARKLEY_SMOKE_ENTER") {
                     return c.smoke_enter(secs.parse().unwrap_or(10.0));
                 }
+                if std::env::var_os("BARKLEY_SMOKE_REOPEN").is_some() {
+                    return c.smoke_reopen();
+                }
                 if std::env::var_os("BARKLEY_SMOKE_KEYS").is_none() {
                     c.move_selection(1);
                     eprintln!("smoke: after down, selected={}", ui.table.selectedRow());
@@ -1229,15 +1281,16 @@ impl Controller {
 
 #[cfg(debug_assertions)]
 impl Controller {
-    /// Debug-only: with `BARKLEY_SMOKE_ENTER=<seconds>`, run the first row if
-    /// it enters a scope, wait, then log the view (and snapshot) and exit.
+    /// Debug-only: with `BARKLEY_SMOKE_ENTER=<seconds>`, run the first row that
+    /// enters a scope (header rows aside), wait, then log the view (and snapshot) and exit.
     fn smoke_enter(&self, secs: f64) {
-        let first = self.ivars().items.borrow().first().cloned();
-        if !matches!(first.map(|i| i.action), Some(Action::Enter { .. })) {
-            eprintln!("smoke: first row doesn't enter a scope");
+        // Never a header row: in the chat plugins that starts a real new chat.
+        let enters = |i: &Item| !i.header && matches!(i.action, Action::Enter { .. });
+        let Some(row) = self.ivars().items.borrow().iter().position(enters) else {
+            eprintln!("smoke: no row enters a scope");
             std::process::exit(1);
-        }
-        self.run_row(0);
+        };
+        self.run_row(row);
         // `BARKLEY_SMOKE_FILES=a,b`: attach these as if dropped; `BARKLEY_SMOKE_TEXT`: type this.
         if let Ok(files) = std::env::var("BARKLEY_SMOKE_FILES") {
             self.drop_files(files.split(',').map(str::to_string).collect());
@@ -1365,7 +1418,7 @@ impl Controller {
         );
     }
 
-    /// Debug-only (`BARKLEY_SMOKE_REOPEN=1` after `BARKLEY_SMOKE_ENTER`): hide and
+    /// Debug-only (`BARKLEY_SMOKE_REOPEN=1`, also after `BARKLEY_SMOKE_ENTER`): hide and
     /// reopen the panel, as you would to get back later, then log the rows it shows.
     fn smoke_reopen(&self) {
         self.hide();

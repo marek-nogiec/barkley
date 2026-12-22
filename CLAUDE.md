@@ -84,13 +84,20 @@ a plugin's view means. `Action::Enter` pushes a plugin's scope (`Controller::sco
 typing/Enter become `Event::Query`/`Submit` via `Dispatcher::scoped`. `refresh_ms` re-requests with
 the same token, so any newer request cancels it. The window spans the screen's height; `above` grows
 the glass up from the bar, `below` grows it down (`panel::frames`). Smoke a scope with
-`BARKLEY_SMOKE_ENTER=<seconds>` (runs the first row if it enters one, then logs the view).
+`BARKLEY_SMOKE_ENTER=<seconds>` (runs the first non-header row that enters one, then logs the view;
+a header row would start a real chat).
 
 **Pins, modes, pills**: `keyword␠` pins the input to a plugin (`Pin`); inside it, a `[[modes]]` keyword
 from the manifest pushes a mode (`try_mode`) and the plugin gets the path as `modes`. `crumbs()` is
 plugin → modes → open scopes, one pill each, and `step_back()` undoes exactly one. More than one pill
 forces the expanded input (`panel::fit_field`). Smoke the way in and out with
 `BARKLEY_SMOKE_STEPS=open,back,…` after `BARKLEY_SMOKE_ENTER`.
+
+**Reopening** (`Controller::show`): a plugin with `restore` (manifest, or `[plugin.<folder>]`) keeps pin,
+scopes, text and view while hidden and only refreshes (`catch_up`); any other state is dropped by
+`start_over`. While hidden, a restoring plugin's in-flight answer still lands (a submit can move the
+scope), so `hide` must not bump the token for it. Smoke: `BARKLEY_SMOKE_REOPEN=1`,
+alone or with `BARKLEY_SMOKE_ENTER`.
 
 **Hotkeys** (`hotkey.rs`): double-⌘ is a pure state machine (`DoubleTap`, unit-tested) fed by NSEvent
 global and local monitors. It needs Accessibility, which is polled until granted. The ⌥Space chord

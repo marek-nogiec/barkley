@@ -6,6 +6,8 @@ icon = "sparkle"
 description = "Ask Claude, continue Claude app sessions"
 # Conversations live in this process, so it must stay running.
 persistent = true
+# Reopening the panel returns to the open chat.
+restore = true
 # The first `c` reads the Claude app's session records (hundreds of files).
 timeout_ms = 5000
 

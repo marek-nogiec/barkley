@@ -45,6 +45,9 @@ pub struct Manifest {
     /// The most rows a search by its keyword shows (default 9); the list scrolls.
     #[serde(default = "default_max_results")]
     pub max_results: usize,
+    /// Hiding the panel in this plugin and reopening it returns to the same place.
+    #[serde(default)]
+    pub restore: bool,
     /// Parts of the plugin with their own trigger.
     #[serde(default)]
     pub modes: Vec<Mode>,
@@ -91,6 +94,7 @@ impl ScriptPlugin {
 
     /// Apply a `[plugin.<id>]` section from config.toml.
     pub fn apply(&mut self, o: &PluginOverride) {
+        self.manifest.restore = o.restore.unwrap_or(self.manifest.restore);
         if let Some(k) = &o.keyword {
             self.manifest.keyword = (!k.is_empty()).then(|| k.clone());
         }
@@ -388,6 +392,10 @@ impl Plugin for ScriptPlugin {
         self.manifest.description.as_deref().filter(|d| !d.is_empty())
     }
 
+    fn restore(&self) -> bool {
+        self.manifest.restore
+    }
+
     fn modes(&self) -> &[Mode] {
         &self.manifest.modes
     }
@@ -554,7 +562,10 @@ done
         });
         assert_eq!(p.keyword(), Some("e"));
         assert_eq!(p.query(&Query::parse("e x"))[0].subtitle, "env=x yo");
-        p.apply(&PluginOverride { keyword: Some(String::new()), ..Default::default() });
+        p.apply(&PluginOverride { keyword: Some(String::new()), restore: Some(true), ..Default::default() });
+        assert!(p.restore());
+        p.apply(&PluginOverride::default());
+        assert!(p.restore(), "only what an override sets changes");
         assert_eq!(p.keyword(), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
