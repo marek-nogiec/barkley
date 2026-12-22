@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use barkley_core::{Action, Dispatcher, Event, Item, Settings, View};
+use barkley_core::{Action, Dispatcher, Event, Item, Mode, Settings, View};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -51,8 +51,9 @@ pub struct Ivars {
     /// Row whose cell currently shows the ↩ accessory.
     selected: Cell<Option<usize>>,
     command_held: Cell<bool>,
-    /// Set while the input belongs to a plugin (after an `Action::Enter`).
-    scope: RefCell<Option<Scope>>,
+    /// What you opened (`Action::Enter`), outermost first; the input belongs to
+    /// the last one, and stepping back returns to the one before.
+    scopes: RefCell<Vec<Scope>>,
     /// What the next reply quotes (⌘R on a block); shown as a card above the input.
     quote: RefCell<Option<String>>,
     /// Set while the input is pinned to a plugin; a scope is always inside a pin.
@@ -68,12 +69,26 @@ pub struct Ivars {
 struct Pin {
     keyword: String,
     label: String,
+    /// The plugin's modes the input is in, outermost first.
+    modes: Vec<Mode>,
+}
+
+impl Pin {
+    fn new(keyword: String, label: String) -> Self {
+        Self { keyword, label, modes: Vec::new() }
+    }
+
+    fn mode_path(&self) -> Vec<String> {
+        self.modes.iter().map(|m| m.keyword.clone()).collect()
+    }
 }
 
 /// Whose input it is: plugin id and the scope it chose.
 struct Scope {
     plugin: String,
     id: String,
+    /// Its pill: the title of the row that opened it.
+    label: String,
 }
 
 const PLACEHOLDER: &str = "Woof?";
@@ -253,7 +268,7 @@ impl Controller {
             visibility: Cell::new(0),
             selected: Cell::new(None),
             command_held: Cell::new(false),
-            scope: RefCell::new(None),
+            scopes: RefCell::new(Vec::new()),
             pin: RefCell::new(None),
             files: RefCell::new(Vec::new()),
             answering: Cell::new(None),
@@ -291,14 +306,14 @@ impl Controller {
         self.reset_chat();
         self.ivars().pin.borrow_mut().take();
         if let Some(ui) = self.ivars().ui.get() {
-            ui.set_pill(None);
+            ui.set_pills(self.mtm(), &[]);
             self.query_changed();
         }
     }
 
     /// Keyboard commands from the query field's editor.
     fn handle_command(&self, cmd: Sel, tv: &NSTextView) -> bool {
-        let scoped = self.ivars().scope.borrow().is_some();
+        let scoped = self.in_scope();
         let rows = !self.ivars().items.borrow().is_empty();
         let multiline = self.ui().field.stringValue().to_string().contains('\n');
         if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
@@ -347,35 +362,24 @@ impl Controller {
         } else if cmd == sel!(cancelOperation:) {
             self.hide();
         } else if cmd == sel!(insertTab:) {
-            // `c` + Tab pins like `c ` does.
-            let text = self.ui().field.stringValue().to_string();
-            if self.ivars().pin.borrow().is_some() || !self.try_pin(&format!("{} ", text.trim())) {
+            // `c` + Tab pins like `c ` does, and enters a mode the same way.
+            let text = format!("{} ", self.ui().field.stringValue().to_string().trim());
+            let pinned = self.ivars().pin.borrow().is_some();
+            if scoped || !(if pinned { self.try_mode(&text) } else { self.try_pin(&text) }) {
                 return false;
             }
-        } else if cmd == sel!(moveLeft:) && scoped && self.ui().field.stringValue().length() == 0 {
-            // ← on an empty input: out of the chat, back to the plugin's list.
-            self.leave_scope();
-        } else if cmd == sel!(moveLeft:)
-            && self.ivars().pin.borrow().is_some()
-            && self.ui().field.stringValue().length() == 0
-        {
-            // …and from the plugin's list out to plain search.
-            self.set_pin(None);
             self.query_changed();
+        } else if cmd == sel!(moveLeft:) && self.ui().field.stringValue().length() == 0 && self.step_back() {
+            // ← on an empty input: one pill back.
         } else if cmd == sel!(deleteBackward:) && self.ui().field.stringValue().length() == 0 {
             // ⌫ on an empty input steps out: quote → queued text back into the
-            // input → scope → plugin list → no pin.
+            // input → one pill back at a time.
             if self.ivars().quote.borrow().is_some() {
                 self.set_quote(None);
             } else if self.can_recall() {
                 self.recall();
-            } else if scoped {
-                self.leave_scope();
-            } else if self.ivars().pin.borrow().is_some() {
-                self.set_pin(None);
-                self.query_changed();
             } else {
-                return false;
+                return self.step_back();
             }
         } else {
             return false;
@@ -504,7 +508,7 @@ impl Controller {
     pub fn quote_block(&self) -> bool {
         let ui = self.ui();
         let Some(text) = ui.selected_block().and_then(|i| ui.block_text(i)) else { return false };
-        if self.ivars().scope.borrow().is_none() {
+        if !self.in_scope() {
             return false;
         }
         self.select_block(None);
@@ -529,16 +533,25 @@ impl Controller {
         bridge::view(dispatcher, source, Arc::clone(&self.ivars().token), token, std::time::Duration::ZERO);
     }
 
-    /// Hand the input to plugin `plugin` under `scope`, optionally submitting `submit`.
-    fn enter(&self, plugin: String, scope: String, submit: Option<String>) {
+    /// Hand the input to plugin `plugin` under `scope`, optionally submitting
+    /// `submit`. `label` names it in the pills.
+    fn enter(&self, plugin: String, scope: String, submit: Option<String>, label: String) {
         self.set_field("");
         self.set_quote(None);
         if self.ivars().pin.borrow().is_none()
             && let Some(p) = self.ivars().dispatcher.borrow().plugin(&plugin)
         {
-            self.set_pin(Some(Pin { keyword: p.keyword().unwrap_or("").to_string(), label: p.name().to_string() }));
+            self.set_pin(Some(Pin::new(p.keyword().unwrap_or("").to_string(), p.name().to_string())));
         }
-        *self.ivars().scope.borrow_mut() = Some(Scope { plugin: plugin.clone(), id: scope.clone() });
+        {
+            let mut scopes = self.ivars().scopes.borrow_mut();
+            // Already open (e.g. a row that answers in its own chat): back to it.
+            match scopes.iter().position(|s| s.plugin == plugin && s.id == scope) {
+                Some(i) => scopes.truncate(i + 1),
+                None => scopes.push(Scope { plugin: plugin.clone(), id: scope.clone(), label }),
+            }
+        }
+        self.update_pills();
         // The list's selection doesn't carry into the chat (Enter would rerun it).
         unsafe { self.ui().table.deselectAll(None) };
         self.ivars().selected.set(None);
@@ -573,7 +586,7 @@ impl Controller {
     /// ↑ takes queued text back: the view offers it, the input is empty and
     /// no block is selected.
     fn can_recall(&self) -> bool {
-        self.ivars().scope.borrow().is_some()
+        self.in_scope()
             && self.ivars().view.borrow().recall
             && self.ui().field.stringValue().to_string().is_empty()
             && self.ui().selected_block().is_none()
@@ -592,7 +605,7 @@ impl Controller {
     }
 
     fn view_wants_key(&self, key: &str) -> bool {
-        self.ivars().scope.borrow().is_some() && self.ivars().view.borrow().keys.iter().any(|k| k == key)
+        self.in_scope() && self.ivars().view.borrow().keys.iter().any(|k| k == key)
     }
 
     /// One of the view's `keys`: the plugin handles it.
@@ -632,7 +645,7 @@ impl Controller {
     }
 
     fn scope_ids(&self) -> Option<(String, String)> {
-        self.ivars().scope.borrow().as_ref().map(|s| (s.plugin.clone(), s.id.clone()))
+        self.ivars().scopes.borrow().last().map(|s| (s.plugin.clone(), s.id.clone()))
     }
 
     /// An answer row in a chat: checkmark it, lock the input until the reply.
@@ -676,7 +689,7 @@ impl Controller {
             self.ui().field.setEditable(true);
             self.focus_field_at_end();
         }
-        if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scope.borrow_mut().as_mut()) {
+        if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scopes.borrow_mut().last_mut()) {
             scope.id = new.clone();
         }
         let refresh = bridge::refresh_delay(&view).filter(|_| self.ivars().shown.get());
@@ -694,7 +707,32 @@ impl Controller {
         }
     }
 
-    /// Out of the scope, back to the pinned plugin's list (or to plain search
+    fn in_scope(&self) -> bool {
+        !self.ivars().scopes.borrow().is_empty()
+    }
+
+    /// Undo the last step in: close what's open (back to what it was opened
+    /// from), leave the mode, then the plugin. False: nothing to leave.
+    fn step_back(&self) -> bool {
+        if self.ivars().scopes.borrow().len() > 1 {
+            self.ivars().scopes.borrow_mut().pop();
+            self.reset_input();
+            self.set_field("");
+            self.update_pills();
+            self.query_changed();
+        } else if self.in_scope() {
+            self.leave_scope();
+        } else if let Some(mut pin) = self.ivars().pin.take() {
+            let in_mode = pin.modes.pop().is_some();
+            self.set_pin(in_mode.then_some(pin));
+            self.query_changed();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Out of every scope, back to the pinned plugin's list (or to plain search
     /// if the plugin has no keyword to pin).
     fn leave_scope(&self) {
         if !self.reset_chat() {
@@ -710,19 +748,25 @@ impl Controller {
     /// Out of any chat, dropping what belongs to it: the scope, chat input
     /// style, quote, attached files and a pending answer. False: wasn't in one.
     fn reset_chat(&self) -> bool {
-        let was = self.ivars().scope.borrow_mut().take().is_some();
+        let was = !std::mem::take(&mut *self.ivars().scopes.borrow_mut()).is_empty();
+        self.reset_input();
+        if let Some(ui) = self.ivars().ui.get() {
+            ui.set_chat_input(false);
+            self.update_pills();
+        }
+        was
+    }
+
+    /// Drop what was about to be sent in a chat: quote, files, a pending answer.
+    fn reset_input(&self) {
         self.set_quote(None);
         if !self.ivars().files.borrow().is_empty() {
             self.ivars().files.borrow_mut().clear();
             self.files_changed();
         }
-        if let Some(ui) = self.ivars().ui.get() {
-            ui.set_chat_input(false);
-            if self.ivars().answering.take().is_some() {
-                ui.field.setEditable(true);
-            }
+        if self.ivars().answering.take().is_some() {
+            self.ui().field.setEditable(true);
         }
-        was
     }
 
     /// Another app took focus. If that was a click that may become a drag
@@ -757,7 +801,7 @@ impl Controller {
     /// Files dropped on the panel: attached to the next message, in a chat
     /// only (elsewhere there's nothing to send them with).
     fn drop_files(&self, paths: Vec<String>) -> bool {
-        if self.ivars().scope.borrow().is_none() || paths.is_empty() {
+        if !self.in_scope() || paths.is_empty() {
             return false;
         }
         {
@@ -797,8 +841,37 @@ impl Controller {
     }
 
     fn set_pin(&self, pin: Option<Pin>) {
-        self.ui().set_pill(pin.as_ref().map(|p| p.label.as_str()));
         *self.ivars().pin.borrow_mut() = pin;
+        self.update_pills();
+    }
+
+    /// Where the input is: the plugin, its modes, then what's open.
+    fn crumbs(&self) -> Vec<String> {
+        let pin = self.ivars().pin.borrow();
+        let pin = pin.iter().flat_map(|p| std::iter::once(&p.label).chain(p.modes.iter().map(|m| &m.name)));
+        pin.chain(self.ivars().scopes.borrow().iter().map(|s| &s.label)).cloned().collect()
+    }
+
+    fn update_pills(&self) {
+        self.ui().set_pills(self.mtm(), &self.crumbs());
+    }
+
+    /// If `text` starts with a mode's keyword and a space, enter it and keep the rest.
+    fn try_mode(&self, text: &str) -> bool {
+        let entered = {
+            let mut pin = self.ivars().pin.borrow_mut();
+            let Some(pin) = pin.as_mut() else { return false };
+            let dispatcher = self.ivars().dispatcher.borrow();
+            let Some(plugin) = dispatcher.by_keyword(&pin.keyword) else { return false };
+            Mode::typed(Mode::inside(plugin.modes(), &pin.mode_path()), text).map(|(mode, rest)| {
+                pin.modes.push(mode.clone());
+                rest.to_string()
+            })
+        };
+        let Some(rest) = entered else { return false };
+        self.set_field(&rest);
+        self.update_pills();
+        true
     }
 
     /// If `text` starts with a plugin keyword and a space, pin it and keep the rest.
@@ -809,7 +882,7 @@ impl Controller {
             return false;
         };
         let rest = text.trim_start()[keyword.len()..].trim_start().to_string();
-        self.set_pin(Some(Pin { keyword, label }));
+        self.set_pin(Some(Pin::new(keyword, label)));
         self.set_field(&rest);
         true
     }
@@ -882,7 +955,7 @@ impl Controller {
             let keyword = self.ivars().settings.borrow().default_plugin.clone();
             let label = self.ivars().dispatcher.borrow().by_keyword(&keyword).map(|p| p.name().to_string());
             if let Some(label) = label.filter(|_| !keyword.is_empty()) {
-                self.set_pin(Some(Pin { keyword, label }));
+                self.set_pin(Some(Pin::new(keyword, label)));
             }
         }
         let started = Instant::now();
@@ -936,9 +1009,12 @@ impl Controller {
         if self.ivars().pin.borrow().is_none() && self.try_pin(&text) {
             return self.query_changed();
         }
-        let pinned = self.ivars().pin.borrow().as_ref().map(|p| p.keyword.clone());
-        if let Some(keyword) = pinned.filter(|k| !k.is_empty()) {
-            return self.request(Source::Search(format!("{keyword} {text}")));
+        if self.try_mode(&text) {
+            return self.query_changed();
+        }
+        let pinned = self.ivars().pin.borrow().as_ref().map(|p| (p.keyword.clone(), p.mode_path()));
+        if let Some((keyword, modes)) = pinned.filter(|(k, _)| !k.is_empty()) {
+            return self.request(Source::Pinned { keyword, modes, text });
         }
         if text.trim().is_empty() {
             self.ivars().token.fetch_add(1, Ordering::SeqCst); // drop in-flight results
@@ -973,7 +1049,7 @@ impl Controller {
         // In a scope, rows wait for the arrows, so Enter still submits.
         if let Some(row) = keep {
             self.select_row(row);
-        } else if n > 0 && self.ivars().scope.borrow().is_none() {
+        } else if n > 0 && !self.in_scope() {
             // The first real row, not a group's header row above it.
             let first = self.ivars().items.borrow().iter().position(|it| !it.header).unwrap_or(0);
             self.select_row(first);
@@ -1005,7 +1081,7 @@ impl Controller {
     /// In a chat showing choices (rows), a digit typed into the empty input
     /// picks that row, like clicking it. True: it did.
     fn pick_by_number(&self) -> bool {
-        if self.ivars().scope.borrow().is_none() {
+        if !self.in_scope() {
             return false;
         }
         let text = self.ui().field.stringValue().to_string();
@@ -1037,11 +1113,11 @@ impl Controller {
         if self.ivars().answering.get().is_some() {
             return; // one answer at a time
         }
-        if self.ivars().scope.borrow().is_some() && matches!(item.action, Action::Enter { submit: Some(_), .. }) {
+        if self.in_scope() && matches!(item.action, Action::Enter { submit: Some(_), .. }) {
             self.mark_chosen(row);
         }
         if let Action::Enter { plugin, scope, submit } = item.action {
-            self.enter(plugin, scope, submit);
+            self.enter(plugin, scope, submit, item.title);
         } else if let Action::Pin(keyword) = &item.action {
             self.pin_keyword(keyword);
         } else if item.action != Action::Nothing {
@@ -1123,8 +1199,7 @@ impl Controller {
                     f.size.width,
                     f.size.height
                 );
-                let pill = c.ivars().pin.borrow().as_ref().map(|p| p.label.clone());
-                eprintln!("smoke: pill={pill:?} field={:?}", ui.field.stringValue().to_string());
+                eprintln!("smoke: pills={:?} field={:?}", c.crumbs(), ui.field.stringValue().to_string());
                 for it in c.ivars().items.borrow().iter() {
                     eprintln!("smoke:   {} | {} | {:?} | {:?}", it.title, it.subtitle, it.icon, it.action);
                 }
@@ -1194,6 +1269,9 @@ impl Controller {
                 if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
                     ui.snapshot(&path);
                 }
+                if let Ok(steps) = std::env::var("BARKLEY_SMOKE_STEPS") {
+                    return c.smoke_steps(steps.split(',').map(str::to_string).collect());
+                }
                 if std::env::var_os("BARKLEY_SMOKE_BLOCKS").is_some() {
                     return c.smoke_blocks();
                 }
@@ -1204,6 +1282,30 @@ impl Controller {
             });
         });
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(secs, false, &block) };
+    }
+
+    /// Debug-only (`BARKLEY_SMOKE_STEPS=open,back,back` after `BARKLEY_SMOKE_ENTER`):
+    /// open the first row or step back, logging the pills (and a snapshot) each time.
+    fn smoke_steps(&self, mut steps: Vec<String>) {
+        if steps.is_empty() {
+            std::process::exit(0);
+        }
+        let step = steps.remove(0);
+        if step == "open" {
+            self.run_row(0)
+        } else {
+            self.step_back();
+        }
+        let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+            with(|c| {
+                eprintln!("smoke: {step} → pills={:?} rows={}", c.crumbs(), c.ui().table.numberOfRows());
+                if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
+                    c.ui().snapshot(&path.replace(".png", &format!("-{}.png", steps.len())));
+                }
+                c.smoke_steps(steps.clone());
+            });
+        });
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, false, &block) };
     }
 
     /// Debug-only (`BARKLEY_SMOKE_BLOCKS=1` after `BARKLEY_SMOKE_ENTER`): list the
@@ -1271,9 +1373,9 @@ impl Controller {
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
                 let ui = c.ui();
-                let pill = c.ivars().pin.borrow().as_ref().map(|p| p.label.clone());
                 eprintln!(
-                    "smoke: reopened, pill={pill:?} field={:?} scope={:?}",
+                    "smoke: reopened, pills={:?} field={:?} scope={:?}",
+                    c.crumbs(),
                     ui.field.stringValue().to_string(),
                     c.scope_ids()
                 );
@@ -1423,7 +1525,7 @@ fn shift_held() -> bool {
 /// ⌃C: empty the input, like a shell. False when it's already empty.
 /// Whether the panel takes a drop of files now (only inside a chat).
 pub fn accepts_files() -> bool {
-    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.ivars().scope.borrow().is_some()))
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.in_scope()))
 }
 
 /// ⌘V in a chat with copied files or an image: attach them. False: paste as usual.

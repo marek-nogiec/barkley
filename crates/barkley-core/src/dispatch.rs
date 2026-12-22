@@ -71,6 +71,17 @@ impl Dispatcher {
         view
     }
 
+    /// The view for `text` typed while the input is pinned to `keyword`, in `modes`.
+    pub fn pinned(&self, keyword: &str, modes: &[String], text: &str) -> View {
+        let Some(plugin) = self.by_keyword(keyword) else { return View::default() };
+        let mut view = plugin.view(&ViewRequest { modes: modes.to_vec(), ..ViewRequest::query(text.trim()) });
+        if let Some(items) = view.items_mut() {
+            rank(items, text.trim());
+            items.truncate(plugin.max_results());
+        }
+        view
+    }
+
     /// The view of plugin `plugin_id` for input that belongs to its `scope`.
     /// `req` for plugin `plugin_id` (its `scope` set): what the scope shows.
     pub fn scoped(&self, plugin_id: &str, req: &ViewRequest) -> View {
@@ -229,6 +240,16 @@ mod tests {
         ]);
         assert_eq!(titles(&d.search("audio")), ["device"]);
         assert_eq!(titles(&d.search("audi")), ["general-item"]);
+    }
+
+    #[test]
+    fn pinned_asks_only_that_plugin() {
+        let d = Dispatcher::new(vec![
+            p("kw", Some("g"), false, vec![("kw-item", 1)]),
+            p("general", None, false, vec![("general-item", 100)]),
+        ]);
+        assert_eq!(titles(&d.pinned("g", &["m".into()], "foo")), ["kw-item"]);
+        assert!(d.pinned("zz", &[], "foo").is_empty());
     }
 
     #[test]

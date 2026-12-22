@@ -119,6 +119,9 @@ const STRIP_H: f64 = 32.0;
 const ICON_SMALL: f64 = 15.0;
 const PILL_H_SMALL: f64 = 20.0;
 const PILL_PAD_SMALL: f64 = 8.0;
+/// Between pills, and the widest one in the strip (a longer label is cut off).
+const PILL_GAP: f64 = 6.0;
+const PILL_MAX_W: f64 = 200.0;
 
 /// Horizontal inset of the selection pill inside the panel.
 const PILL_INSET: f64 = 10.0;
@@ -337,6 +340,69 @@ fn command_chars(event: &NSEvent) -> Option<String> {
     Some(event.charactersIgnoringModifiers()?.to_string())
 }
 
+/// One step of where the input is.
+struct Pill {
+    view: Retained<NSBox>,
+    label: Retained<NSTextField>,
+}
+
+impl Pill {
+    fn new(mtm: MainThreadMarker, text: &str) -> Self {
+        let view = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::ZERO);
+        view.setBoxType(NSBoxType::Custom);
+        view.setBorderWidth(0.0);
+        view.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.22));
+        view.setContentViewMargins(NSSize::new(0.0, 0.0));
+        view.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        let label = label(mtm, text, 17.0, NSRect::ZERO);
+        view.addSubview(&label);
+        Self { view, label }
+    }
+
+    /// Put it at `x`: small in the strip, or big beside the text. Returns its width.
+    fn place(&self, x: f64, small: bool) -> f64 {
+        let (font, h, pad, label_h, bar_h) = if small {
+            (12.0, PILL_H_SMALL, PILL_PAD_SMALL, 16.0, STRIP_H)
+        } else {
+            (17.0, PILL_H, PILL_PAD, 22.0, FIELD_H)
+        };
+        self.label.setFont(Some(&NSFont::systemFontOfSize_weight(font, unsafe { NSFontWeightMedium })));
+        let text_w = self.label.cell().map_or(80.0, |c| c.cellSize().width).ceil();
+        let w = if small { (text_w + 2.0 * pad).min(PILL_MAX_W) } else { text_w + 2.0 * pad };
+        self.view.setCornerRadius(h / 2.0);
+        self.view.setFrame(NSRect::new(NSPoint::new(x, (bar_h - h) / 2.0), NSSize::new(w, h)));
+        self.label.setFrame(NSRect::new(NSPoint::new(pad, (h - label_h) / 2.0), NSSize::new(w - 2.0 * pad, label_h)));
+        self.view.setHidden(false);
+        w
+    }
+}
+
+/// Lay `pills` out in the strip from `x`. When they don't all fit before
+/// `right`, the ones after the first give way: the plugin and the latest steps stay.
+fn place_crumbs(pills: &[Pill], x: f64, right: f64) {
+    let widths: Vec<f64> = pills.iter().map(|p| p.place(x, true) + PILL_GAP).collect();
+    let skip = crumbs_to_skip(&widths, right - x + PILL_GAP);
+    let mut x = x;
+    for (i, pill) in pills.iter().enumerate() {
+        if (1..=skip).contains(&i) {
+            pill.view.setHidden(true);
+        } else {
+            x += pill.place(x, true) + PILL_GAP;
+        }
+    }
+}
+
+/// How many pills after the first to leave out so the rest fit in `room`.
+fn crumbs_to_skip(widths: &[f64], room: f64) -> usize {
+    let mut total: f64 = widths.iter().sum();
+    let mut skip = 0;
+    while total > room && skip + 2 < widths.len() {
+        skip += 1;
+        total -= widths[skip];
+    }
+    skip
+}
+
 /// What the glass is currently shaped for.
 #[derive(Clone, Copy, PartialEq)]
 struct Layout {
@@ -384,9 +450,9 @@ pub struct PanelUi {
     /// What a reply will quote, shown above the input.
     quote: Region,
     layout: Cell<Layout>,
-    /// Left of the field: the plugin the input is pinned to.
-    pill: Retained<NSBox>,
-    pill_label: Retained<NSTextField>,
+    /// Where the input is, outermost first: the plugin it's pinned to, then its
+    /// modes and what's open. One sits left of the field; more get the strip.
+    pills: RefCell<Vec<Pill>>,
     /// Right edge of the bar: spins while the view says it's busy.
     busy: Retained<objc2_app_kit::NSProgressIndicator>,
     /// The magnifier left of the field (small, in the header strip, when expanded).
@@ -544,22 +610,6 @@ impl PanelUi {
         unsafe { busy.stopAnimation(None) };
         bar.addSubview(&busy);
 
-        let pill = NSBox::initWithFrame(
-            NSBox::alloc(mtm),
-            NSRect::new(NSPoint::new(FIELD_X, (FIELD_H - PILL_H) / 2.0), NSSize::new(0.0, PILL_H)),
-        );
-        pill.setBoxType(NSBoxType::Custom);
-        pill.setBorderWidth(0.0);
-        pill.setCornerRadius(PILL_H / 2.0);
-        pill.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.22));
-        pill.setContentViewMargins(NSSize::new(0.0, 0.0));
-        pill.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
-        pill.setHidden(true);
-        let pill_label = label(mtm, "", 17.0, NSRect::ZERO);
-        pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
-        pill.addSubview(&pill_label);
-        bar.addSubview(&pill);
-
         let footer = label(mtm, "", 12.0, NSRect::ZERO);
         footer.setTextColor(Some(&NSColor::secondaryLabelColor()));
         footer.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -626,8 +676,7 @@ impl PanelUi {
             below,
             quote,
             layout: Cell::new(EMPTY),
-            pill,
-            pill_label,
+            pills: RefCell::new(Vec::new()),
             busy,
             search_icon,
             strip,
@@ -694,11 +743,17 @@ impl PanelUi {
         self.update_to_bottom();
     }
 
-    /// Show `label` as a pill left of the field (input pinned to a plugin), or hide it.
-    pub fn set_pill(&self, label: Option<&str>) {
-        self.pill.setHidden(label.is_none());
-        if let Some(text) = label {
-            self.pill_label.setStringValue(&NSString::from_str(text));
+    /// Show where the input is as pills, one per step in.
+    pub fn set_pills(&self, mtm: MainThreadMarker, labels: &[String]) {
+        {
+            let mut pills = self.pills.borrow_mut();
+            for pill in pills.drain(..) {
+                pill.view.removeFromSuperview();
+            }
+            pills.extend(labels.iter().map(|l| Pill::new(mtm, l)));
+            for pill in pills.iter() {
+                self.bar.addSubview(&pill.view);
+            }
         }
         self.fit_field(false);
     }
@@ -820,33 +875,23 @@ impl PanelUi {
     /// (expanded): a header strip with a small icon and pill, the text the
     /// full width under it, then the files.
     pub fn fit_field(&self, _animate: bool) {
-        let pinned = !self.pill.isHidden();
-        let pill_text_w = || self.pill_label.cell().map_or(80.0, |c| c.cellSize().width).ceil();
+        let pills = self.pills.borrow();
         let right = 24.0 + 18.0 + 8.0;
 
         // Whether the text fits on one line beside the icon and the pill.
-        self.pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightMedium })));
-        let pill_w = pill_text_w() + 2.0 * PILL_PAD;
-        let row_x = if pinned { FIELD_X + pill_w + 10.0 } else { FIELD_X };
+        let row_x = match pills.first() {
+            Some(pill) => FIELD_X + pill.place(FIELD_X, false) + 10.0,
+            None => FIELD_X,
+        };
         let line = self.line_height();
         let one_line = self.text_height(WIDTH - row_x - right) <= line;
-        // Chats always use the roomy layout; search expands only when it needs to.
-        let expanded = self.chat_input.get() || !one_line || !self.chips.borrow().is_empty();
+        // Chats always use the roomy layout; search expands only when it needs
+        // to, or when there's more than one pill.
+        let expanded = self.chat_input.get() || pills.len() > 1 || !one_line || !self.chips.borrow().is_empty();
         self.strip.setHidden(!expanded);
 
         let (bar, field_frame) = if expanded {
-            let label_h = 16.0;
-            self.pill_label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
-            let w = pill_text_w() + 2.0 * PILL_PAD_SMALL;
-            self.pill.setCornerRadius(PILL_H_SMALL / 2.0);
-            self.pill.setFrame(NSRect::new(
-                NSPoint::new(24.0 + ICON_SMALL + 8.0, (STRIP_H - PILL_H_SMALL) / 2.0),
-                NSSize::new(w, PILL_H_SMALL),
-            ));
-            self.pill_label.setFrame(NSRect::new(
-                NSPoint::new(PILL_PAD_SMALL, (PILL_H_SMALL - label_h) / 2.0),
-                NSSize::new(w - 2.0 * PILL_PAD_SMALL, label_h),
-            ));
+            place_crumbs(&pills, 24.0 + ICON_SMALL + 8.0, WIDTH - 24.0 - 16.0 - 8.0);
             self.search_icon.setFrame(NSRect::new(
                 NSPoint::new(24.0, (STRIP_H - ICON_SMALL) / 2.0),
                 NSSize::new(ICON_SMALL, ICON_SMALL),
@@ -880,13 +925,6 @@ impl PanelUi {
             }
             (bottom, field)
         } else {
-            self.pill.setCornerRadius(PILL_H / 2.0);
-            self.pill
-                .setFrame(NSRect::new(NSPoint::new(FIELD_X, (FIELD_H - PILL_H) / 2.0), NSSize::new(pill_w, PILL_H)));
-            self.pill_label.setFrame(NSRect::new(
-                NSPoint::new(PILL_PAD, (PILL_H - 22.0) / 2.0),
-                NSSize::new(pill_w - 2.0 * PILL_PAD, 22.0),
-            ));
             self.search_icon.setFrame(NSRect::new(NSPoint::new(24.0, (FIELD_H - 28.0) / 2.0), NSSize::new(28.0, 28.0)));
             self.busy.setFrame(NSRect::new(
                 NSPoint::new(WIDTH - 24.0 - 18.0, (FIELD_H - 18.0) / 2.0),
@@ -1483,6 +1521,14 @@ fn label(mtm: MainThreadMarker, text: &str, size: f64, frame: NSRect) -> Retaine
 mod tests {
     use super::*;
     use barkley_core::Action;
+
+    #[test]
+    fn crumbs_keep_the_first_and_the_latest() {
+        assert_eq!(crumbs_to_skip(&[100.0, 100.0], 300.0), 0);
+        assert_eq!(crumbs_to_skip(&[100.0, 100.0, 100.0, 100.0], 300.0), 1);
+        assert_eq!(crumbs_to_skip(&[200.0, 200.0, 200.0], 100.0), 1, "never the first or the last");
+        assert_eq!(crumbs_to_skip(&[], 100.0), 0);
+    }
 
     #[test]
     fn rows_grow_with_subtitle_lines() {

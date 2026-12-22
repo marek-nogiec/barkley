@@ -43,9 +43,9 @@ System Settings → General → Login Items.
 | Esc / click outside | hide |
 | keyword + Space or Tab (`c `) | pin the input to that plugin: its name shows as a pill and you type without the prefix |
 | ↓ on an empty input | the installed plugins with their icons; moving to one puts its keyword in the input, and Enter, → or Space pins it (↑ from the first leaves the list) |
-| ⌫ on an empty input | step back: remove a quote, take back a queued message, leave a chat for the plugin's list, then remove the pill |
-| ← on an empty input in a chat | back to the plugin's list |
-| ← on an empty input in a plugin's list | out to plain search |
+| a plugin's own trigger + Space or Tab (`h ` in some plugin) | enter that part of it ([modes](#modes)): another pill, and you type without the prefix |
+| ⌫ on an empty input | step back: remove a quote, take back a queued message, then one pill at a time |
+| ← on an empty input | one pill back: from a chat to where you opened it, out of a mode, then to plain search |
 | Drop files on the panel in a chat | attached to your next message, shown as chips under the text (✕ on hover removes one) |
 | ⌘V in a chat with a copied file or image | attached the same way (copied text still pastes as text) |
 | → at the end of the input, on a row that opens a chat | opens it, like Enter |
@@ -269,6 +269,9 @@ timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched
 persistent = false   # optional; see "Persistent mode"
 max_results = 9      # optional; the most rows a search by its keyword shows, default 9 (a long list scrolls)
+[[modes]]            # optional, see "Modes"
+keyword = "l"
+name = "Loud"
 [env]                # optional; config.toml's [plugin.<folder>.env] overrides it
 GREETING = "hi"
 ```
@@ -370,9 +373,31 @@ a mode) and `keys` (keys the plugin handles, e.g. `["shift+tab"]`: pressing one 
 `"event": "key"` with `"key": "shift+tab"`) and `suggestion` (a proposed next message, shown in the empty
 input; Tab or → puts it in the input).
 
+#### Modes
+
+A plugin can have parts with their own trigger: subfeatures, settings, one kind of result. List them
+in the manifest, nested as deep as you need:
+
+```toml
+[[modes]]
+keyword = "h"
+name = "Heroes"      # its pill
+
+[[modes.modes]]      # inside Heroes
+keyword = "s"
+name = "Settings"
+```
+
+While the input is pinned to the plugin, `h` + Space (or Tab) enters Heroes, then `s` + Space enters
+Settings. The plugin gets the text without the triggers, and where it was typed in `"modes"`:
+`{"id": 9, "query": "axe", "modes": ["h"]}`, or `$BARKLEY_MODES` (`h s`) for one-shot plugins.
+Every step in is a pill: the plugin, its modes, then each row you opened. With more than one, they
+sit on their own line above the input.
+
 **Scopes.** A row with `{"type": "enter", "scope": "c1"}` hands the input to its plugin. Until you
-leave (⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing
-sends `"event": "query"` and Enter, with no row selected, `"event": "submit"`. `"submit": "text"`
+leave (← or ⌫ on an empty input, or hiding the panel), each request carries `"scope": "c1"`: typing
+sends `"event": "query"` and Enter, with no row selected, `"event": "submit"`. The row's title becomes
+a pill. A row in a scope can open another one; stepping back returns to the first. `"submit": "text"`
 on the action sends that text straight away. A view's `scope` moves the input to another scope, e.g.
 from `"new"` to the conversation the plugin just created. Requests look like
 `{"id": 8, "query": "…", "scope": "c1", "event": "submit"}`; refreshes use `"event": "refresh"`.

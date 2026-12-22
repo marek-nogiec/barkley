@@ -80,11 +80,17 @@ element (like `message`, in `barkley_plugin::chat`) instead expands into existin
 
 **Views** (`View`, `Node`): plugins return element trees for the regions above/below the input;
 `render.rs` builds them, `panel::show_view` sizes and animates the glass. The app never knows what
-a plugin's view means. `Action::Enter` puts the input in a plugin's scope (`Controller::scope`);
+a plugin's view means. `Action::Enter` pushes a plugin's scope (`Controller::scopes`, the last one owns the input);
 typing/Enter become `Event::Query`/`Submit` via `Dispatcher::scoped`. `refresh_ms` re-requests with
 the same token, so any newer request cancels it. The window spans the screen's height; `above` grows
 the glass up from the bar, `below` grows it down (`panel::frames`). Smoke a scope with
 `BARKLEY_SMOKE_ENTER=<seconds>` (runs the first row if it enters one, then logs the view).
+
+**Pins, modes, pills**: `keyword␠` pins the input to a plugin (`Pin`); inside it, a `[[modes]]` keyword
+from the manifest pushes a mode (`try_mode`) and the plugin gets the path as `modes`. `crumbs()` is
+plugin → modes → open scopes, one pill each, and `step_back()` undoes exactly one. More than one pill
+forces the expanded input (`panel::fit_field`). Smoke the way in and out with
+`BARKLEY_SMOKE_STEPS=open,back,…` after `BARKLEY_SMOKE_ENTER`.
 
 **Hotkeys** (`hotkey.rs`): double-⌘ is a pure state machine (`DoubleTap`, unit-tested) fed by NSEvent
 global and local monitors. It needs Accessibility, which is polled until granted. The ⌥Space chord

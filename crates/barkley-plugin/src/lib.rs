@@ -54,6 +54,9 @@ pub struct Request {
     /// The text in the input (keyword stripped when routed by keyword).
     #[serde(default)]
     pub query: String,
+    /// The manifest's `[[modes]]` the input is in, outermost first (their keywords).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<String>,
     /// The scope the input belongs to, after an [`Action::Enter`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
@@ -607,6 +610,9 @@ pub fn run_view(mut f: impl FnMut(&Request) -> View) {
         let req = Request {
             id: 0,
             query: query(),
+            modes: std::env::var("BARKLEY_MODES")
+                .map(|m| m.split_whitespace().map(str::to_string).collect())
+                .unwrap_or_default(),
             scope: std::env::var("BARKLEY_SCOPE").ok(),
             event: Event::Query,
             files: Vec::new(),

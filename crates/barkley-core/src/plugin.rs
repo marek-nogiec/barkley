@@ -115,6 +115,32 @@ impl Item {
     }
 }
 
+/// A part of a plugin with its own trigger, from `[[modes]]` in its manifest:
+/// its keyword and a space, typed while the input is pinned to the plugin (or
+/// to the mode around it), puts the input in it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Mode {
+    pub keyword: String,
+    /// Shown as a pill.
+    pub name: String,
+    /// Modes inside this one.
+    #[serde(default)]
+    pub modes: Vec<Mode>,
+}
+
+impl Mode {
+    /// The modes that can be entered from `path` (keywords, outermost first).
+    pub fn inside<'a>(modes: &'a [Mode], path: &[String]) -> &'a [Mode] {
+        path.iter().fold(modes, |at, k| at.iter().find(|m| m.keyword == *k).map_or(&[], |m| &m.modes))
+    }
+
+    /// The mode `text` enters (a keyword, then a space), and what follows.
+    pub fn typed<'a, 't>(modes: &'a [Mode], text: &'t str) -> Option<(&'a Mode, &'t str)> {
+        let (word, rest) = text.trim_start().split_once(' ')?;
+        Some((modes.iter().find(|m| m.keyword == word)?, rest.trim_start()))
+    }
+}
+
 pub trait Plugin: Send + Sync {
     fn id(&self) -> &str;
     /// Display name, e.g. for the pill when the input is pinned to this plugin.
@@ -134,6 +160,10 @@ pub trait Plugin: Send + Sync {
     /// One line on what it does, for the plugin list.
     fn description(&self) -> Option<&str> {
         None
+    }
+    /// Its parts with their own trigger.
+    fn modes(&self) -> &[Mode] {
+        &[]
     }
     /// The most rows a search by its keyword shows.
     fn max_results(&self) -> usize {
@@ -156,6 +186,8 @@ pub use barkley_plugin::{Align, Event, Status, TextStyle};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ViewRequest {
     pub query: String,
+    /// The [`Mode`]s the input is in (keywords), outermost first.
+    pub modes: Vec<String>,
     pub scope: Option<String>,
     pub event: Event,
     /// Dropped files (absolute paths), sent with a submit.
@@ -250,6 +282,17 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modes_nest_and_need_a_space() {
+        let mode = |k: &str, modes| Mode { keyword: k.into(), name: k.to_uppercase(), modes };
+        let modes = [mode("h", vec![mode("s", vec![])]), mode("i", vec![])];
+        assert_eq!(Mode::typed(&modes, "h").map(|m| m.1), None);
+        assert_eq!(Mode::typed(&modes, "h axe").map(|(m, rest)| (m.name.as_str(), rest)), Some(("H", "axe")));
+        assert!(Mode::typed(&modes, "s ").is_none(), "only inside h");
+        assert!(Mode::typed(Mode::inside(&modes, &["h".into()]), "s ").is_some());
+        assert!(Mode::inside(&modes, &["i".into()]).is_empty() && Mode::inside(&modes, &["x".into()]).is_empty());
+    }
 
     #[test]
     fn parses_keyword_and_args() {
