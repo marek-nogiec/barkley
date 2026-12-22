@@ -337,6 +337,7 @@ fn convert(items: Vec<proto::Item>, dir: &Path, plugin: &str) -> Vec<Item> {
             tag: it.tag,
             header: it.header && it.group.is_some(),
             depth: it.depth,
+            markdown: it.markdown,
             group: it.group,
             status: it.status,
             is_error: false,

@@ -1439,6 +1439,9 @@ pub fn make_cell(
         let y = top + 7.0 - i as f64 * SUBTITLE_LINE_H;
         let subtitle = label(mtm, line, 13.0, NSRect::new(NSPoint::new(text_x, y), NSSize::new(text_w, 18.0)));
         subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        if item.markdown {
+            subtitle.setAttributedStringValue(&crate::render::inline(line, 13.0, &NSColor::secondaryLabelColor()));
+        }
         cell.addSubview(&subtitle);
     }
     if item.subtitle.is_empty() {

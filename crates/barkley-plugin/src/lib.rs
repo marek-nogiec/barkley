@@ -439,6 +439,9 @@ pub struct Item {
     /// above it with a smaller depth. Barkley indents it and draws the lines.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub depth: u32,
+    /// The subtitle has inline markup: `**bold**`, `*italic*`, `` `code` ``.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub markdown: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -520,6 +523,12 @@ impl Item {
     pub fn header_of(mut self, g: impl Into<String>) -> Self {
         self.group = Some(g.into());
         self.header = true;
+        self
+    }
+
+    /// The subtitle has inline markup (see [`Item::markdown`]).
+    pub fn markdown(mut self) -> Self {
+        self.markdown = true;
         self
     }
 
@@ -683,7 +692,7 @@ mod tests {
             Item::new("b").subtitle("s").run("say", ["hi"]),
             Item::new("c").copy("t").score(5),
             Item { icon: Some(Icon::Path { path: "i.png".into() }), ..Item::new("d") },
-            Item::new("e").enter("s1").depth(2),
+            Item::new("e").enter("s1").depth(2).markdown(),
             Item::new("f").enter_and_submit("new", "hello"),
         ];
         let json = serde_json::to_string(&Output { items: items.clone(), view: None }).unwrap();

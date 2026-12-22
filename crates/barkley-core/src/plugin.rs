@@ -75,6 +75,8 @@ pub struct Item {
     pub header: bool,
     /// Nesting in a tree of rows; 0 = top level.
     pub depth: u32,
+    /// The subtitle has inline markup.
+    pub markdown: bool,
     /// Rendered as an error row (e.g. a script plugin failed).
     pub is_error: bool,
 }
@@ -93,6 +95,7 @@ impl Item {
             status: None,
             header: false,
             depth: 0,
+            markdown: false,
             is_error: false,
         }
     }

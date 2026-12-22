@@ -251,6 +251,7 @@ from inside the plugin folder, and reads JSON from stdout:
 | `tag` | Short label at the right edge, e.g. "Current". |
 | `group` | Rows with the same group sit together under a header with its name, e.g. a project. Groups keep the order they first appear in. |
 | `header` | `true`: this row is its `group`'s header. It looks like the group name, but you can select it and press Enter, e.g. to start something new in that project. It stays first in its group. |
+| `markdown` | `true`: the subtitle has inline markup (`**bold**`, `*italic*`, `` `code` ``). |
 | `depth` | Nesting in a tree of rows (default 0): a row belongs to the closest row above with a smaller depth, and is drawn indented with connecting lines. |
 | `status` | A coloured dot in the icon column (on the icon's corner if there is one): `idle` grey, `running` green and pulsing, `waiting` orange (needs you), `done` blue, `error` red. |
 
