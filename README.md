@@ -243,7 +243,7 @@ from inside the plugin folder, and reads JSON from stdout:
 | Field | |
 |---|---|
 | `title` | Required. |
-| `subtitle` | Smaller second line. |
+| `subtitle` | Smaller text under the title. With line breaks (`\n`) each line gets its own, and the row grows to fit. |
 | `action` | `open_url` (`url`), `copy` (`text`) or `run` (`cmd`, `args`). Without it the row is info only. |
 | `icon` | `{"symbol": "<SF Symbol name>"}` or `{"path": "<image relative to the plugin folder>"}`. |
 | `score` | Higher ranks first. Without it, rows keep the order you printed them in. |
@@ -251,6 +251,7 @@ from inside the plugin folder, and reads JSON from stdout:
 | `tag` | Short label at the right edge, e.g. "Current". |
 | `group` | Rows with the same group sit together under a header with its name, e.g. a project. Groups keep the order they first appear in. |
 | `header` | `true`: this row is its `group`'s header. It looks like the group name, but you can select it and press Enter, e.g. to start something new in that project. It stays first in its group. |
+| `depth` | Nesting in a tree of rows (default 0): a row belongs to the closest row above with a smaller depth, and is drawn indented with connecting lines. |
 | `status` | A coloured dot in the icon column (on the icon's corner if there is one): `idle` grey, `running` green and pulsing, `waiting` orange (needs you), `done` blue, `error` red. |
 
 A non-zero exit, invalid JSON or a timeout shows a red error row, and the process group gets killed
@@ -267,6 +268,7 @@ description = "Says hello"  # optional; one line under its name in the plugin li
 timeout_ms = 1500    # optional, default 1500
 fallback = false     # optional; true = also answers queries nothing else matched
 persistent = false   # optional; see "Persistent mode"
+max_results = 9      # optional; the most rows a search by its keyword shows, default 9 (a long list scrolls)
 [env]                # optional; config.toml's [plugin.<folder>.env] overrides it
 GREETING = "hi"
 ```
@@ -345,13 +347,14 @@ A `list` that is the whole `below` region is the selectable result list.
 |---|---|
 | `list` | `items`: rows, as above. |
 | `column` | `children`, stacked top to bottom, `gap` points apart (default 12). |
+| `row` | `children` side by side, `gap` points apart (default 12), centred on each other. Each gets the width that's left, so put text or a column last. |
 | `text` | `text`; `style` `body` / `secondary` / `error` / `reading` (the serif New York, larger, roomy lines; chat messages use it); `align` `leading` / `trailing`; `markdown: true` renders `**bold**`, `*italic*` and `` `code` ``. |
 | `code` | `text` in a monospaced, tinted box (e.g. a snippet). |
 | `bubble` | A tinted rounded box around `child`, at most ¾ wide; `align` as for text. |
 | `quote` | `child` with an accent bar on its left. |
 | `message` | One chat message, drawn the same in every plugin: `from` `user` (a bubble on the right; leading `> ` lines show as a quote) or `assistant` (selectable paragraphs and fenced code blocks); `text`. |
 | `tool` | One tool call in a chat, drawn the same in every plugin: `name`, `detail` (e.g. the command or query), `result` (its first line shows under it), `error`, `running` (a spinner instead). |
-| `image` | A picture from a file: `path` (absolute), `align`. Scaled down to fit, with rounded corners. In a chat, your messages show attached images this way. |
+| `image` | A picture from a file: `path` (absolute, or relative to the plugin folder), `width` in points (default its own size), `align`. Scaled down to fit, with rounded corners. In a chat, your messages show attached images this way. |
 | `spinner` | Activity indicator with an optional `label`. |
 | `divider` | A hairline. |
 

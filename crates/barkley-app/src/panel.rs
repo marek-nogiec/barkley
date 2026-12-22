@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAttributedStringNSExtendedStringDrawing, NSBackingStoreType, NSBezelStyle,
     NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
@@ -42,6 +42,8 @@ const LIST_PAD: f64 = 8.0;
 pub const ROW_H: f64 = 56.0;
 /// Room above the first row of a group for its name.
 pub const HEADER_H: f64 = 30.0;
+/// What each subtitle line after the first adds to a row.
+const SUBTITLE_LINE_H: f64 = 17.0;
 /// A group header that is a row of its own (`Item::header`): selectable.
 pub const HEADER_ROW_H: f64 = 38.0;
 const MAX_ROWS: usize = barkley_core::dispatch::MAX_RESULTS;
@@ -123,6 +125,12 @@ const PILL_INSET: f64 = 10.0;
 const ICON: f64 = 30.0;
 /// A status dot without an icon.
 const DOT: f64 = 9.0;
+/// Trees: how far each level moves right, the connecting lines' width and
+/// their gap to an icon. Deeper rows than `MAX_DEPTH` don't move further.
+const TREE_STEP: f64 = 36.0;
+const TREE_LINE: f64 = 1.5;
+const TREE_GAP: f64 = 4.0;
+const MAX_DEPTH: u32 = 6;
 
 define_class!(
     // SAFETY: NSPanel has no subclassing requirements; no Drop impl.
@@ -267,6 +275,8 @@ define_class!(
     #[unsafe(super(NSTableRowView, NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "BarkleyRowView"]
+    #[ivars = f64]
+    /// Its ivar: the height of the group header above the row.
     pub struct RowView;
 
     impl RowView {
@@ -281,8 +291,7 @@ define_class!(
         fn draw_selection(&self, _dirty: NSRect) {
             // Only the row itself, not a group header above it.
             let b = self.bounds();
-            // A header row (shorter than a row) gets a pill of its own height.
-            let h = if b.size.height < ROW_H { b.size.height } else { ROW_H };
+            let h = b.size.height - self.ivars();
             let y = if self.isFlipped() { b.origin.y + b.size.height - h } else { b.origin.y };
             let r = NSRect::new(
                 NSPoint::new(b.origin.x + PILL_INSET, y + 2.0),
@@ -296,8 +305,8 @@ define_class!(
 );
 
 impl RowView {
-    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        unsafe { msg_send![super(Self::alloc(mtm).set_ivars(())), init] }
+    pub fn new(mtm: MainThreadMarker, header: f64) -> Retained<Self> {
+        unsafe { msg_send![super(Self::alloc(mtm).set_ivars(header)), init] }
     }
 }
 
@@ -391,6 +400,8 @@ pub struct PanelUi {
     chips: RefCell<Vec<Retained<attach::Chip>>>,
     /// In a chat the input is smaller text with roomier lines (search stays big).
     chat_input: Cell<bool>,
+    /// The rows are taller than their room, so the list scrolls.
+    rows_clipped: Cell<bool>,
     /// A small line under the input (the view's `footer`), hidden without one.
     footer: Retained<NSTextField>,
     /// Window height (the screen's visible height).
@@ -624,6 +635,7 @@ impl PanelUi {
             tray_bg,
             chips: RefCell::new(Vec::new()),
             chat_input: Cell::new(false),
+            rows_clipped: Cell::new(false),
             footer,
             win_h: Cell::new(WINDOW_H_FALLBACK),
             to_bottom,
@@ -648,7 +660,10 @@ impl PanelUi {
         let below = match &view.below {
             None | Some(Node::List(_)) => {
                 self.below.clear();
-                Below::Rows((0..view.items().len()).map(|i| row_height(view.items(), i)).sum())
+                let rows: f64 = (0..view.items().len()).map(|i| row_height(view.items(), i)).sum();
+                let room = self.rows_room(above);
+                self.rows_clipped.set(rows > room);
+                Below::Rows(rows.min(room))
             }
             Some(node) => Below::Height(self.below.show(mtm, node).min(max)),
         };
@@ -978,6 +993,12 @@ impl PanelUi {
         (self.win_h.get() * 0.75).round()
     }
 
+    /// The height left for rows under the bar with `above` over it; a longer list scrolls.
+    fn rows_room(&self, above: f64) -> f64 {
+        let empty = self.frames(Layout { above, below: Below::Rows(0.0), ..self.layout.get() });
+        (empty.glass.origin.y - MARGIN - 2.0 * LIST_PAD - 1.0).max(ROW_H)
+    }
+
     fn frames(&self, layout: Layout) -> Frames {
         let above = if layout.above > 0.0 { layout.above + 1.0 } else { 0.0 };
         let below_h = match layout.below {
@@ -1011,7 +1032,8 @@ impl PanelUi {
             Below::Rows(h) => (true, h),
             Below::Height(_) => (false, 0.0),
         };
-        let results_h = (MAX_ROWS as f64 * ROW_H).max(rows_h);
+        // A clipped list is exactly as tall as what shows, so it can scroll to its last row.
+        let results_h = if self.rows_clipped.get() { rows_h } else { (MAX_ROWS as f64 * ROW_H).max(rows_h) };
         let results = NSRect::new(NSPoint::new(0.0, f.below_y + LIST_PAD), NSSize::new(WIDTH, results_h));
         let below = NSRect::new(NSPoint::new(0.0, f.below_y), NSSize::new(WIDTH, if rows { 0.0 } else { f.below_h }));
         self.results.setHidden(!rows);
@@ -1182,13 +1204,60 @@ pub fn row_header(items: &[Item], row: usize) -> Option<&str> {
 }
 
 pub fn row_height(items: &[Item], row: usize) -> f64 {
-    if items.get(row).is_some_and(|it| it.header) {
-        HEADER_ROW_H
-    } else if row_header(items, row).is_some() {
-        ROW_H + HEADER_H
-    } else {
-        ROW_H
+    match items.get(row) {
+        Some(it) if it.header => HEADER_ROW_H,
+        Some(it) => body_height(it) + header_height(items, row),
+        None => ROW_H,
     }
+}
+
+/// Room for the group name above `row`, if it shows one.
+pub fn header_height(items: &[Item], row: usize) -> f64 {
+    if row_header(items, row).is_some() { HEADER_H } else { 0.0 }
+}
+
+/// A row without the group name above it: taller with each extra subtitle line.
+fn body_height(item: &Item) -> f64 {
+    ROW_H + item.subtitle.lines().count().saturating_sub(1) as f64 * SUBTITLE_LINE_H
+}
+
+/// Whether a line runs down past `row` at tree `level` (1 = the lines under a
+/// top-level row): a later sibling at that level is still to come.
+fn tree_continues(items: &[Item], row: usize, level: u32) -> bool {
+    items[row + 1..]
+        .iter()
+        .take_while(|it| it.group == items[row].group)
+        .find(|it| it.depth <= level)
+        .is_some_and(|it| it.depth == level)
+}
+
+/// The lines joining `row` to its parent, siblings and children in a tree,
+/// each level a column under its parent's icon. In cell coordinates (y up).
+fn tree_lines(items: &[Item], row: usize, icon_x: f64) -> Vec<NSRect> {
+    let depth = items[row].depth.min(MAX_DEPTH);
+    let column = |level: u32| icon_x + f64::from(level - 1) * TREE_STEP + ICON / 2.0;
+    let vertical = |x: f64, from: f64, to: f64| NSRect::new(NSPoint::new(x, from), NSSize::new(TREE_LINE, to - from));
+    // The icon sits at the top of a taller row.
+    let height = body_height(&items[row]);
+    let middle = (height - ROW_H / 2.0).round();
+    let mut lines = Vec::new();
+    for level in 1..=depth {
+        let continues = tree_continues(items, row, level);
+        if continues {
+            lines.push(vertical(column(level), 0.0, height));
+        } else if level == depth {
+            lines.push(vertical(column(level), middle, height));
+        }
+        if level == depth {
+            let start = NSPoint::new(column(level), middle);
+            lines.push(NSRect::new(start, NSSize::new(TREE_STEP - ICON / 2.0 - TREE_GAP, TREE_LINE)));
+        }
+    }
+    let parent = items.get(row + 1).is_some_and(|it| it.group == items[row].group && it.depth > items[row].depth);
+    if parent && depth < MAX_DEPTH {
+        lines.push(vertical(column(depth + 1), 0.0, height - (ROW_H + ICON) / 2.0 - TREE_GAP));
+    }
+    lines
 }
 
 /// A group header row: the group name like a plain header, plus the verb
@@ -1201,7 +1270,7 @@ fn header_cell(mtm: MainThreadMarker, item: &Item, width: f64, selected: bool) -
     let right = width - PILL_INSET - 14.0;
     let mut text_right = right;
     if selected {
-        let badge = key_badge(mtm, "\u{21a9}", right);
+        let badge = key_badge(mtm, "\u{21a9}", right, 0.0);
         let mut f = badge.frame();
         f.origin.y = (h - f.size.height) / 2.0;
         badge.setFrame(f);
@@ -1249,18 +1318,24 @@ pub fn make_cell(
         NSRect::new(NSPoint::ZERO, NSSize::new(width, row_height(items, row))),
     );
     let icon_x = PILL_INSET + 14.0;
+    // The cell isn't flipped. Everything but extra subtitle lines keeps its
+    // place in the row's top ROW_H, which starts at `top`.
+    let top = body_height(item) - ROW_H;
     if let Some(name) = header {
-        // The cell isn't flipped: the row keeps y 0…ROW_H, the header sits on top.
         let h = label(
             mtm,
             name,
             12.0,
-            NSRect::new(NSPoint::new(icon_x, ROW_H + 4.0), NSSize::new(width - 2.0 * icon_x, 16.0)),
+            NSRect::new(NSPoint::new(icon_x, top + ROW_H + 4.0), NSSize::new(width - 2.0 * icon_x, 16.0)),
         );
         h.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold })));
         h.setTextColor(Some(&NSColor::secondaryLabelColor()));
         cell.addSubview(&h);
     }
+    for line in tree_lines(items, row, icon_x) {
+        cell.addSubview(&Hairline::new(mtm, line));
+    }
+    let icon_x = icon_x + f64::from(item.depth.min(MAX_DEPTH)) * TREE_STEP;
     // Icon column is always reserved so titles line up across rows; a status
     // dot alone needs only a narrow one.
     let dot_only = item.icon.is_none() && item.status.is_some();
@@ -1269,7 +1344,7 @@ pub fn make_cell(
 
     if let Some(image) = item.icon.as_ref().and_then(icon_image) {
         let iv = NSImageView::imageViewWithImage(&image, mtm);
-        iv.setFrame(NSRect::new(NSPoint::new(icon_x, (ROW_H - ICON) / 2.0), NSSize::new(ICON, ICON)));
+        iv.setFrame(NSRect::new(NSPoint::new(icon_x, top + (ROW_H - ICON) / 2.0), NSSize::new(ICON, ICON)));
         iv.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         let tint = if item.is_error { NSColor::systemRedColor() } else { NSColor::labelColor() };
         iv.setContentTintColor(Some(&tint));
@@ -1277,7 +1352,7 @@ pub fn make_cell(
     }
     if let Some(status) = item.status.filter(|_| item.icon.is_some()) {
         // With an icon, the dot sits on its corner.
-        let center = NSPoint::new(icon_x + ICON - 4.0, (ROW_H - ICON) / 2.0 + 4.0);
+        let center = NSPoint::new(icon_x + ICON - 4.0, top + (ROW_H - ICON) / 2.0 + 4.0);
         cell.addSubview(&status_dot(mtm, status, 9.0, center));
     }
 
@@ -1285,23 +1360,28 @@ pub fn make_cell(
     let mut text_right = right;
     match (accessory, verb(item)) {
         (Accessory::Enter, Some(verb)) => {
-            let badge = key_badge(mtm, "\u{21a9}", right);
+            let badge = key_badge(mtm, "\u{21a9}", right, top);
             let badge_x = badge.frame().origin.x;
             cell.addSubview(&badge);
-            let l = label(mtm, verb, 13.0, NSRect::new(NSPoint::new(badge_x - 108.0, 19.0), NSSize::new(100.0, 18.0)));
+            let l = label(
+                mtm,
+                verb,
+                13.0,
+                NSRect::new(NSPoint::new(badge_x - 108.0, top + 19.0), NSSize::new(100.0, 18.0)),
+            );
             l.setTextColor(Some(&NSColor::secondaryLabelColor()));
             l.setAlignment(NSTextAlignment::Right);
             cell.addSubview(&l);
             text_right = badge_x - 60.0;
         }
         (Accessory::Shortcut, _) if row < 9 => {
-            let badge = key_badge(mtm, &format!("\u{2318}{}", row + 1), right);
+            let badge = key_badge(mtm, &format!("\u{2318}{}", row + 1), right, top);
             text_right = badge.frame().origin.x - 12.0;
             cell.addSubview(&badge);
         }
         _ => {
             if let Some(tag) = &item.tag {
-                let badge = key_badge(mtm, tag, right);
+                let badge = key_badge(mtm, tag, right, top);
                 text_right = badge.frame().origin.x - 12.0;
                 cell.addSubview(&badge);
             }
@@ -1309,19 +1389,21 @@ pub fn make_cell(
     }
     let text_w = (text_right - text_x).max(40.0);
 
-    let title = label(mtm, &item.title, 17.0, NSRect::new(NSPoint::new(text_x, 26.0), NSSize::new(text_w, 22.0)));
+    let title = label(mtm, &item.title, 17.0, NSRect::new(NSPoint::new(text_x, top + 26.0), NSSize::new(text_w, 22.0)));
     if item.is_error {
         title.setTextColor(Some(&NSColor::systemRedColor()));
     }
     cell.addSubview(&title);
     unsafe { cell.setTextField(Some(&title)) };
 
-    if !item.subtitle.is_empty() {
-        let subtitle =
-            label(mtm, &item.subtitle, 13.0, NSRect::new(NSPoint::new(text_x, 7.0), NSSize::new(text_w, 18.0)));
+    // One label a line, so each is cut off on its own when it's too long.
+    for (i, line) in item.subtitle.lines().enumerate() {
+        let y = top + 7.0 - i as f64 * SUBTITLE_LINE_H;
+        let subtitle = label(mtm, line, 13.0, NSRect::new(NSPoint::new(text_x, y), NSSize::new(text_w, 18.0)));
         subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
         cell.addSubview(&subtitle);
-    } else {
+    }
+    if item.subtitle.is_empty() {
         title.setFrameOrigin(NSPoint::new(text_x, (ROW_H - 22.0) / 2.0));
     }
     if let Some(status) = item.status.filter(|_| dot_only) {
@@ -1333,13 +1415,13 @@ pub fn make_cell(
     Some(cell)
 }
 
-/// Small rounded key cap, right-aligned at `right`.
-fn key_badge(mtm: MainThreadMarker, text: &str, right: f64) -> Retained<NSBox> {
+/// Small rounded key cap, right-aligned at `right`, in the ROW_H from `top` up.
+fn key_badge(mtm: MainThreadMarker, text: &str, right: f64, top: f64) -> Retained<NSBox> {
     let w = 14.0 + 9.0 * text.chars().count() as f64;
     let h = 22.0;
     let b = NSBox::initWithFrame(
         NSBox::alloc(mtm),
-        NSRect::new(NSPoint::new(right - w, (ROW_H - h) / 2.0), NSSize::new(w, h)),
+        NSRect::new(NSPoint::new(right - w, top + (ROW_H - h) / 2.0), NSSize::new(w, h)),
     );
     b.setBoxType(NSBoxType::Custom);
     b.setBorderWidth(0.0);
@@ -1395,4 +1477,30 @@ fn label(mtm: MainThreadMarker, text: &str, size: f64, frame: NSRect) -> Retaine
     l.setFont(Some(&NSFont::systemFontOfSize(size)));
     l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     l
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barkley_core::Action;
+
+    #[test]
+    fn rows_grow_with_subtitle_lines() {
+        let mut items = vec![Item::new("a", "", Action::Nothing), Item::new("b", "1\n2\n3", Action::Nothing)];
+        assert_eq!((row_height(&items, 0), row_height(&items, 1)), (ROW_H, ROW_H + 2.0 * SUBTITLE_LINE_H));
+        items[1].group = Some("g".into());
+        assert_eq!(row_height(&items, 1), ROW_H + 2.0 * SUBTITLE_LINE_H + HEADER_H);
+    }
+
+    #[test]
+    fn tree_lines_run_until_the_last_sibling() {
+        // a ─ b ─ c, b2; then a second tree.
+        let items: Vec<Item> =
+            [0, 1, 2, 1, 0].iter().map(|&depth| Item { depth, ..Item::new("x", "", Action::Nothing) }).collect();
+        assert!(tree_continues(&items, 1, 1), "b2 follows b");
+        assert!(tree_continues(&items, 2, 1), "past c, down to b2");
+        assert!(!tree_continues(&items, 2, 2), "c is b's last child");
+        assert!(!tree_continues(&items, 3, 1), "the next row is another tree");
+        assert!(tree_lines(&items, 4, 0.0).is_empty());
+    }
 }

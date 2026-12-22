@@ -169,8 +169,8 @@ define_class!(
         }
 
         #[unsafe(method_id(tableView:rowViewForRow:))]
-        fn row_view(&self, _table: &NSTableView, _row: NSInteger) -> Option<Retained<NSTableRowView>> {
-            Some(Retained::into_super(RowView::new(self.mtm())))
+        fn row_view(&self, _table: &NSTableView, row: NSInteger) -> Option<Retained<NSTableRowView>> {
+            Some(Retained::into_super(RowView::new(self.mtm(), panel::header_height(&self.ivars().items.borrow(), row as usize))))
         }
     }
 
@@ -1315,6 +1315,9 @@ fn describe(node: &barkley_core::Node) -> String {
         Node::List(items) => format!("list[{}]", items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(", ")),
         Node::Column { children, .. } => {
             format!("column[{}]", children.iter().map(describe).collect::<Vec<_>>().join(" | "))
+        }
+        Node::Row { children, .. } => {
+            format!("row[{}]", children.iter().map(describe).collect::<Vec<_>>().join(" | "))
         }
         Node::Text { text, style, .. } => format!("text({style:?}: {text})"),
         Node::Code { text, .. } => format!("code({text})"),

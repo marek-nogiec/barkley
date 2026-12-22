@@ -157,6 +157,13 @@ pub enum Node {
         #[serde(default = "default_gap")]
         gap: u32,
     },
+    /// Children side by side, `gap` points apart, centred on each other. Each
+    /// gets the width that's left, so one that fills it (text, a column) goes last.
+    Row {
+        children: Vec<Node>,
+        #[serde(default = "default_gap")]
+        gap: u32,
+    },
     /// Wrapping text.
     Text {
         text: String,
@@ -185,9 +192,13 @@ pub enum Node {
     },
     /// Quoted content: `child` with an accent bar on its left.
     Quote { child: Box<Node> },
-    /// A picture from a file (absolute path), scaled down to fit, rounded.
+    /// A picture from a file (absolute, or relative to the plugin folder),
+    /// scaled down to fit, rounded.
     Image {
         path: String,
+        /// Show it this many points wide instead of its own size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
         #[serde(default, skip_serializing_if = "Align::is_leading")]
         align: Align,
     },
@@ -326,6 +337,10 @@ impl Node {
         Node::Column { children, gap: default_gap() }
     }
 
+    pub fn row(children: Vec<Node>) -> Self {
+        Node::Row { children, gap: default_gap() }
+    }
+
     pub fn text(text: impl Into<String>) -> Self {
         Node::Text {
             text: text.into(),
@@ -377,7 +392,7 @@ impl Node {
     }
 
     pub fn image(path: impl Into<String>, align: Align) -> Self {
-        Node::Image { path: path.into(), align }
+        Node::Image { path: path.into(), width: None, align }
     }
 
     pub fn spinner(label: Option<&str>) -> Self {
@@ -388,6 +403,7 @@ impl Node {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub title: String,
+    /// Under the title. Each line of it is a line in the row, which grows to fit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subtitle: String,
     /// Higher ranks first. Without it, items keep the order they were printed in.
@@ -416,6 +432,14 @@ pub struct Item {
     /// It stays first in its group.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub header: bool,
+    /// How deep this row sits in a tree: a row belongs to the closest row
+    /// above it with a smaller depth. Barkley indents it and draws the lines.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What a row's status dot says.
@@ -493,6 +517,18 @@ impl Item {
     pub fn header_of(mut self, g: impl Into<String>) -> Self {
         self.group = Some(g.into());
         self.header = true;
+        self
+    }
+
+    /// Nest this row in a tree (see [`Item::depth`]).
+    pub fn depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// An image in the plugin folder as the icon.
+    pub fn image(mut self, path: impl Into<String>) -> Self {
+        self.icon = Some(Icon::Path { path: path.into() });
         self
     }
 
@@ -641,7 +677,7 @@ mod tests {
             Item::new("b").subtitle("s").run("say", ["hi"]),
             Item::new("c").copy("t").score(5),
             Item { icon: Some(Icon::Path { path: "i.png".into() }), ..Item::new("d") },
-            Item::new("e").enter("s1"),
+            Item::new("e").enter("s1").depth(2),
             Item::new("f").enter_and_submit("new", "hello"),
         ];
         let json = serde_json::to_string(&Output { items: items.clone(), view: None }).unwrap();
@@ -664,6 +700,7 @@ mod tests {
                 Node::markdown("**yo**"),
                 Node::spinner(Some("Thinking…")),
                 Node::Divider,
+                Node::row(vec![Node::image("i.png", Align::Leading), Node::text("beside it")]),
                 Node::markdown("para").selectable(),
                 Node::code("fn main() {}").selectable(),
                 Node::quote(Node::styled("quoted", TextStyle::Secondary)),
