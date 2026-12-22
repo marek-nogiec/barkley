@@ -584,6 +584,38 @@ fn styled(
     out
 }
 
+/// One line with inline markup only (`**bold**`, `*italic*`, `` `code` ``) in
+/// the system font, cut off with "…" when it's too long.
+pub fn inline(text: &str, size: f64, color: &NSColor) -> Retained<NSMutableAttributedString> {
+    let para = NSMutableParagraphStyle::new();
+    para.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+    let out = NSMutableAttributedString::new();
+    let system = NSFont::systemFontOfSize(size);
+    for span in spans(text) {
+        let mut traits = NSFontDescriptorSymbolicTraits::empty();
+        traits.set(NSFontDescriptorSymbolicTraits::TraitBold, span.bold);
+        traits.set(NSFontDescriptorSymbolicTraits::TraitItalic, span.italic);
+        let font = if span.code {
+            NSFont::monospacedSystemFontOfSize_weight(size - 1.0, unsafe { NSFontWeightRegular })
+        } else {
+            let desc = system.fontDescriptor().fontDescriptorWithSymbolicTraits(traits);
+            NSFont::fontWithDescriptor_size(&desc, size).unwrap_or_else(|| system.clone())
+        };
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
+        let values: [&AnyObject; 3] = [&font, color, &para];
+        let attrs = NSDictionary::from_slices(&keys, &values);
+        let piece = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(&span.text),
+                Some(&attrs),
+            )
+        };
+        out.appendAttributedString(&piece);
+    }
+    out
+}
+
 /// The tallest a picture in a view gets, and its corner radius.
 const IMAGE_MAX_H: f64 = 180.0;
 const IMAGE_RADIUS: f64 = 12.0;
