@@ -66,7 +66,7 @@ impl Dispatcher {
 
         if let Some(items) = view.items_mut() {
             rank(items, needle);
-            items.truncate(MAX_RESULTS);
+            items.truncate(keyworded.iter().map(|p| p.max_results()).max().unwrap_or(MAX_RESULTS));
         }
         view
     }
@@ -272,6 +272,28 @@ mod tests {
         let many: Vec<_> = (0..20).map(|i| ("x", i)).collect();
         let d = Dispatcher::new(vec![p("a", None, false, many)]);
         assert_eq!(d.search("q").items().len(), MAX_RESULTS);
+    }
+
+    #[test]
+    fn keyword_plugin_can_raise_the_cap() {
+        struct Long(Option<&'static str>);
+        impl Plugin for Long {
+            fn id(&self) -> &str {
+                "long"
+            }
+            fn keyword(&self) -> Option<&str> {
+                self.0
+            }
+            fn max_results(&self) -> usize {
+                15
+            }
+            fn view(&self, _: &ViewRequest) -> View {
+                View::list((0..20).map(|_| Item::new("x", "", Action::Nothing)).collect())
+            }
+        }
+        assert_eq!(Dispatcher::new(vec![Arc::new(Long(Some("l")))]).search("l q").items().len(), 15);
+        // Without its keyword it shares the list with others.
+        assert_eq!(Dispatcher::new(vec![Arc::new(Long(None))]).search("q").items().len(), MAX_RESULTS);
     }
 
     #[test]

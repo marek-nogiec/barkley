@@ -42,6 +42,9 @@ pub struct Manifest {
     /// Keep the process running and send queries over stdin (see `barkley_plugin`).
     #[serde(default)]
     pub persistent: bool,
+    /// The most rows a search by its keyword shows (default 9); the list scrolls.
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
     /// Extra environment for the process; `[plugin.<name>.env]` in config.toml overrides it.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -49,6 +52,10 @@ pub struct Manifest {
 
 fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_MS
+}
+
+fn default_max_results() -> usize {
+    crate::dispatch::MAX_RESULTS
 }
 
 /// A running persistent plugin.
@@ -282,7 +289,13 @@ fn convert_node(n: proto::Node, dir: &Path, plugin: &str) -> Node {
         proto::Node::Tool { name, detail, result, error, running } => {
             convert_node(proto::chat::expand_tool(&name, &detail, result.as_deref(), error, running), dir, plugin)
         }
-        proto::Node::Image { path, align } => Node::Image { path, align },
+        proto::Node::Row { children, gap } => {
+            Node::Row { children: children.into_iter().map(|c| convert_node(c, dir, plugin)).collect(), gap }
+        }
+        // Joining keeps a path that's already absolute.
+        proto::Node::Image { path, width, align } => {
+            Node::Image { path: dir.join(path).to_string_lossy().into_owned(), width, align }
+        }
         proto::Node::Spinner { label } => Node::Spinner { label },
         proto::Node::Divider => Node::Divider,
         proto::Node::Unknown => Node::Unknown,
@@ -316,6 +329,7 @@ fn convert(items: Vec<proto::Item>, dir: &Path, plugin: &str) -> Vec<Item> {
             verb: it.verb,
             tag: it.tag,
             header: it.header && it.group.is_some(),
+            depth: it.depth,
             group: it.group,
             status: it.status,
             is_error: false,
@@ -364,6 +378,10 @@ impl Plugin for ScriptPlugin {
 
     fn description(&self) -> Option<&str> {
         self.manifest.description.as_deref().filter(|d| !d.is_empty())
+    }
+
+    fn max_results(&self) -> usize {
+        self.manifest.max_results
     }
 
     fn view(&self, req: &ViewRequest) -> View {

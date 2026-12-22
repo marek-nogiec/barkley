@@ -73,6 +73,8 @@ pub struct Item {
     pub status: Option<Status>,
     /// Drawn as its group's header, yet selectable; first in its group.
     pub header: bool,
+    /// Nesting in a tree of rows; 0 = top level.
+    pub depth: u32,
     /// Rendered as an error row (e.g. a script plugin failed).
     pub is_error: bool,
 }
@@ -90,6 +92,7 @@ impl Item {
             group: None,
             status: None,
             header: false,
+            depth: 0,
             is_error: false,
         }
     }
@@ -131,6 +134,10 @@ pub trait Plugin: Send + Sync {
     /// One line on what it does, for the plugin list.
     fn description(&self) -> Option<&str> {
         None
+    }
+    /// The most rows a search by its keyword shows.
+    fn max_results(&self) -> usize {
+        crate::dispatch::MAX_RESULTS
     }
     /// Answer one request with a view. Must return quickly; slow work goes in
     /// the background and shows up through `refresh_ms`.
@@ -190,11 +197,12 @@ pub struct View {
 pub enum Node {
     List(Vec<Item>),
     Column { children: Vec<Node>, gap: u32 },
+    Row { children: Vec<Node>, gap: u32 },
     Text { text: String, style: TextStyle, align: Align, markdown: bool, selectable: bool },
     Code { text: String, selectable: bool },
     Bubble { child: Box<Node>, align: Align },
     Quote { child: Box<Node> },
-    Image { path: String, align: Align },
+    Image { path: String, width: Option<u32>, align: Align },
     Spinner { label: Option<String> },
     Divider,
     Unknown,

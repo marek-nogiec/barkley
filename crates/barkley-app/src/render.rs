@@ -250,6 +250,24 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64, blocks: &mut Vec<Block>
             col.setFrameSize(size);
             Built { view: Retained::into_super(col), size, align: Align::Leading }
         }
+        Node::Row { children, gap } => {
+            let mut built = Vec::new();
+            let mut x = 0.0;
+            for child in children {
+                let b = build(mtm, child, (width - x).max(1.0), blocks);
+                let at = x;
+                x += b.size.width + f64::from(*gap);
+                built.push((at, b));
+            }
+            let h = built.iter().map(|(_, b)| b.size.height).fold(0.0, f64::max);
+            let size = NSSize::new((x - f64::from(*gap)).clamp(0.0, width), h);
+            let row = Flipped::new(mtm, size);
+            for (x, b) in built {
+                b.view.setFrameOrigin(NSPoint::new(x, ((h - b.size.height) / 2.0).round()));
+                row.addSubview(&b.view);
+            }
+            Built { view: Retained::into_super(row), size, align: Align::Leading }
+        }
         Node::Bubble { child, align } => {
             let inner = build(mtm, child, width * 0.75 - 2.0 * BUBBLE_X, blocks);
             let size = NSSize::new(inner.size.width + 2.0 * BUBBLE_X, inner.size.height + 2.0 * BUBBLE_Y);
@@ -274,7 +292,7 @@ fn build(mtm: MainThreadMarker, node: &Node, width: f64, blocks: &mut Vec<Block>
             wrap.addSubview(&inner.view);
             Built { view: Retained::into_super(wrap), size, align: Align::Leading }
         }
-        Node::Image { path, align } => image_view(mtm, path, *align, width),
+        Node::Image { path, width: shown, align } => image_view(mtm, path, *shown, *align, width),
         Node::Spinner { label } => {
             let row = Flipped::new(mtm, NSSize::new(width, 20.0));
             row.addSubview(&spinner(mtm, NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(16.0, 16.0))));
@@ -572,7 +590,7 @@ const IMAGE_RADIUS: f64 = 12.0;
 
 /// A picture from `path`, scaled down to fit (never up), with rounded corners.
 /// A file that won't load shows as "📎 name".
-fn image_view(mtm: MainThreadMarker, path: &str, align: Align, width: f64) -> Built {
+fn image_view(mtm: MainThreadMarker, path: &str, shown: Option<u32>, align: Align, width: f64) -> Built {
     let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path));
     let Some(image) = image.filter(|i| i.size().width > 0.0 && i.size().height > 0.0) else {
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -581,14 +599,15 @@ fn image_view(mtm: MainThreadMarker, path: &str, align: Align, width: f64) -> Bu
         return b;
     };
     let natural = image.size();
-    let scale = (width * 0.6 / natural.width).min(IMAGE_MAX_H / natural.height).min(1.0);
+    let wanted = shown.map_or(1.0, |w| f64::from(w) / natural.width);
+    let scale = (width * 0.6 / natural.width).min(IMAGE_MAX_H / natural.height).min(wanted);
     let size = NSSize::new((natural.width * scale).round(), (natural.height * scale).round());
     let view = NSImageView::imageViewWithImage(&image, mtm);
     view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     view.setFrame(NSRect::new(NSPoint::ZERO, size));
     view.setWantsLayer(true);
     if let Some(layer) = view.layer() {
-        layer.setCornerRadius(IMAGE_RADIUS);
+        layer.setCornerRadius(IMAGE_RADIUS.min(size.height / 6.0));
         layer.setMasksToBounds(true);
     }
     Built { view: Retained::into_super(Retained::into_super(view)), size, align }
