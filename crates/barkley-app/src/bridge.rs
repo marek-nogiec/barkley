@@ -15,6 +15,8 @@ use dispatch2::DispatchQueue;
 pub enum Source {
     /// The search field, routed by keyword or to every plugin.
     Search(String),
+    /// Input pinned to a plugin's keyword, in some of its modes.
+    Pinned { keyword: String, modes: Vec<String>, text: String },
     /// Input that belongs to a plugin's scope.
     /// `files`: dropped files sent with a submit; `key`: the key of an `Event::Key`.
     Scoped { plugin: String, scope: String, event: Event, text: String, files: Vec<String>, key: Option<String> },
@@ -24,7 +26,7 @@ impl Source {
     /// The same request as a refresh (never repeats a submit).
     pub fn refresh(&self) -> Self {
         match self {
-            Source::Search(t) => Source::Search(t.clone()),
+            Source::Search(_) | Source::Pinned { .. } => self.clone(),
             Source::Scoped { plugin, scope, text, .. } => Source::Scoped {
                 plugin: plugin.clone(),
                 scope: scope.clone(),
@@ -52,6 +54,7 @@ pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>
         }
         let view = match &source {
             Source::Search(text) => dispatcher.search(text),
+            Source::Pinned { keyword, modes, text } => dispatcher.pinned(keyword, modes, text),
             Source::Scoped { plugin, scope, event, text, files, key } => {
                 let req = ViewRequest {
                     query: text.clone(),
@@ -59,6 +62,7 @@ pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>
                     event: *event,
                     files: files.clone(),
                     key: key.clone(),
+                    ..ViewRequest::default()
                 };
                 dispatcher.scoped(plugin, &req)
             }

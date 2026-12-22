@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use barkley_plugin as proto;
 use serde::Deserialize;
 
-use crate::plugin::{Action, Event, Icon, Item, Node, Plugin, View, ViewRequest};
+use crate::plugin::{Action, Event, Icon, Item, Mode, Node, Plugin, View, ViewRequest};
 use crate::settings::PluginOverride;
 
 const DEFAULT_TIMEOUT_MS: u64 = 1500;
@@ -45,6 +45,9 @@ pub struct Manifest {
     /// The most rows a search by its keyword shows (default 9); the list scrolls.
     #[serde(default = "default_max_results")]
     pub max_results: usize,
+    /// Parts of the plugin with their own trigger.
+    #[serde(default)]
+    pub modes: Vec<Mode>,
     /// Extra environment for the process; `[plugin.<name>.env]` in config.toml overrides it.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -110,6 +113,9 @@ impl ScriptPlugin {
         cmd.arg(&req.query).env("BARKLEY_QUERY", &req.query).env("BARKLEY_EVENT", event_name(req.event));
         if let Some(scope) = &req.scope {
             cmd.env("BARKLEY_SCOPE", scope);
+        }
+        if !req.modes.is_empty() {
+            cmd.env("BARKLEY_MODES", req.modes.join(" "));
         }
         let mut child = cmd
             .stdin(Stdio::null())
@@ -191,6 +197,7 @@ impl ScriptPlugin {
         let req = proto::Request {
             id,
             query: req.query.clone(),
+            modes: req.modes.clone(),
             scope: req.scope.clone(),
             event: req.event,
             files: req.files.clone(),
@@ -378,6 +385,10 @@ impl Plugin for ScriptPlugin {
 
     fn description(&self) -> Option<&str> {
         self.manifest.description.as_deref().filter(|d| !d.is_empty())
+    }
+
+    fn modes(&self) -> &[Mode] {
+        &self.manifest.modes
     }
 
     fn max_results(&self) -> usize {
@@ -602,17 +613,23 @@ done
 
     #[test]
     fn one_shot_gets_scope_and_event_in_env() {
-        let script =
-            "#!/bin/sh\nprintf '{\"items\":[{\"title\":\"%s %s %s\"}]}' \"$BARKLEY_SCOPE\" \"$BARKLEY_EVENT\" \"$1\"\n";
-        let dir = make_plugin("oneshot-scope", "name = \"O\"\nrun = \"./run.sh\"\n", script);
+        let script = "#!/bin/sh\nprintf '{\"items\":[{\"title\":\"%s %s %s %s\"}]}' \"$BARKLEY_SCOPE\" \"$BARKLEY_EVENT\" \"$1\" \"$BARKLEY_MODES\"\n";
+        let dir = make_plugin(
+            "oneshot-scope",
+            "name = \"O\"\nrun = \"./run.sh\"\n[[modes]]\nkeyword = \"a\"\nname = \"Outer\"\n\
+             [[modes.modes]]\nkeyword = \"b\"\nname = \"Inner\"\n",
+            script,
+        );
         let p = ScriptPlugin::load(&dir).unwrap();
         let view = p.view(&ViewRequest {
             query: "q".into(),
             scope: Some("s".into()),
             event: Event::Refresh,
+            modes: vec!["a".into(), "b".into()],
             ..ViewRequest::default()
         });
-        assert_eq!(view.items()[0].title, "s refresh q");
+        assert_eq!(view.items()[0].title, "s refresh q a b");
+        assert_eq!(p.modes()[0].modes[0].name, "Inner");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
