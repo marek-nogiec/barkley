@@ -11,6 +11,17 @@ pub fn is_enabled() -> bool {
     status() == SMAppServiceStatus::Enabled
 }
 
+/// `Barkley --login-item status|on|off`, for the Config plugin: only the app's
+/// own executable may ask about its login item. Prints whether it's on.
+pub fn cli(what: &str) -> Result<(), String> {
+    let on = matches!(status(), SMAppServiceStatus::Enabled | SMAppServiceStatus::RequiresApproval);
+    if (what == "on" && !on) || (what == "off" && on) {
+        toggle()?;
+    }
+    println!("{}", if is_enabled() { "on" } else { "off" });
+    Ok(())
+}
+
 /// Registers when off, unregisters when on (or still awaiting approval).
 pub fn toggle() -> Result<(), String> {
     let service = unsafe { SMAppService::mainAppService() };

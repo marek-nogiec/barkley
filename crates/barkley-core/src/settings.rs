@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CONFIG: &str = r##"# Barkley config. Changes apply on restart (or "Reload plugins" for the plugins section).
+pub const DEFAULT_CONFIG: &str = r##"# Barkley config. Change it in Barkley (type "config "), or here and then
+# menu-bar icon → Reload Config & Plugins.
 
 # Keyword of a plugin the panel opens in, e.g. "h". ⌫ or ← on an empty input
 # leaves it for plain search. "" opens plain search.
@@ -168,8 +169,62 @@ pub fn app_support_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| expand_tilde("~/Library/Application Support")).join("Barkley")
 }
 
+/// config.toml, or `$BARKLEY_CONFIG` (e.g. a throwaway copy for a test run).
 pub fn config_path() -> PathBuf {
-    app_support_dir().join("config.toml")
+    match std::env::var("BARKLEY_CONFIG") {
+        Ok(p) if !p.is_empty() => expand_tilde(&p),
+        _ => app_support_dir().join("config.toml"),
+    }
+}
+
+/// A chord from config.toml the way macOS writes it: `"alt+space"` → `"⌥Space"`.
+pub fn chord_label(chord: &str) -> String {
+    let (mut control, mut option, mut shift, mut command, mut key) = ("", "", "", "", String::new());
+    for token in chord.split('+').map(str::trim).filter(|t| !t.is_empty()) {
+        match token.to_lowercase().as_str() {
+            "ctrl" | "control" => control = "⌃",
+            "alt" | "option" => option = "⌥",
+            "shift" => shift = "⇧",
+            "cmd" | "command" | "super" | "cmdorctrl" | "cmdorcontrol" | "commandorctrl" | "commandorcontrol" => {
+                command = "⌘"
+            }
+            k => key = key_label(k),
+        }
+    }
+    format!("{control}{option}{shift}{command}{key}")
+}
+
+fn key_label(key: &str) -> String {
+    let named = match key {
+        "enter" => "↩",
+        "tab" => "⇥",
+        "backspace" => "⌫",
+        "delete" => "⌦",
+        "left" | "arrowleft" => "←",
+        "right" | "arrowright" => "→",
+        "up" | "arrowup" => "↑",
+        "down" | "arrowdown" => "↓",
+        "pageup" => "Page Up",
+        "pagedown" => "Page Down",
+        "backquote" => "`",
+        "minus" => "-",
+        "equal" => "=",
+        "bracketleft" => "[",
+        "bracketright" => "]",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "quote" => "'",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return named.into();
+    }
+    let key = key.strip_prefix("key").or_else(|| key.strip_prefix("digit")).filter(|k| k.len() == 1).unwrap_or(key);
+    let mut chars = key.chars();
+    chars.next().map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
 }
 
 pub fn expand_tilde(p: &str) -> PathBuf {
@@ -217,6 +272,15 @@ mod tests {
         assert_eq!(s.plugin["web-search"].keyword.as_deref(), Some("s"));
         assert_eq!(s.plugin["web-search"].env["A"], "b");
         assert_eq!(s.plugin["audio"].enabled, Some(false));
+    }
+
+    #[test]
+    fn chords_read_like_macos_shortcuts() {
+        assert_eq!(chord_label("alt+space"), "⌥Space");
+        assert_eq!(chord_label("cmd+shift+KeyK"), "⇧⌘K");
+        assert_eq!(chord_label("ctrl+alt+comma"), "⌃⌥,");
+        assert_eq!(chord_label("f5"), "F5");
+        assert_eq!(chord_label(""), "");
     }
 
     #[test]

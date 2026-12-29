@@ -67,6 +67,10 @@ pub fn view(dispatcher: Arc<Dispatcher>, source: Source, current: Arc<AtomicU64>
                 dispatcher.scoped(plugin, &req)
             }
         };
+        // The plugin has already changed config.toml, even if you've moved on.
+        if view.reload {
+            DispatchQueue::main().exec_async(crate::controller::apply_config);
+        }
         if current.load(Ordering::SeqCst) != token {
             return;
         }

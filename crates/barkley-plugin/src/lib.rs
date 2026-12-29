@@ -146,6 +146,23 @@ pub struct View {
     /// placeholder; Tab or → puts it in the input to edit or send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// The rows are a menu, also in a scope: the first is selected and Enter
+    /// or → runs the selected one, while typing filters them. Without it, Enter
+    /// in a scope submits what you typed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub menu: bool,
+    /// The next shortcut pressed (one with ⌘, ⌥ or ⌃, or an F-key) comes as
+    /// [`Event::Key`], its `key` written as in config.toml: `"alt+space"`.
+    /// Barkley's own hotkeys are off meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record: bool,
+    /// This scope is finished: step back to where it was opened from. Nothing
+    /// else in the view shows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    /// The plugin changed config.toml: apply it now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reload: bool,
 }
 
 /// One element of a view.
@@ -321,6 +338,23 @@ impl View {
     pub fn suggestion(mut self, text: impl Into<String>) -> Self {
         self.suggestion = Some(text.into());
         self
+    }
+
+    /// The rows are a menu (see [`View::menu`]).
+    pub fn menu(mut self) -> Self {
+        self.menu = true;
+        self
+    }
+
+    /// Ask for the next shortcut pressed (see [`View::record`]).
+    pub fn record(mut self) -> Self {
+        self.record = true;
+        self
+    }
+
+    /// config.toml changed and the scope is finished (see [`View::reload`], [`View::done`]).
+    pub fn saved() -> Self {
+        Self { done: true, reload: true, ..Self::default() }
     }
 
     /// Ask for `key` presses (see [`View::keys`]).
@@ -648,6 +682,10 @@ impl From<View> for Output {
                 footer: None,
                 keys,
                 suggestion: None,
+                menu: false,
+                record: false,
+                done: false,
+                reload: false,
             } if keys.is_empty() => Output { items, view: None },
             view => Output { items: Vec::new(), view: Some(view) },
         }
@@ -724,6 +762,8 @@ mod tests {
             .placeholder("Reply…")
             .refresh_ms(100)
             .busy(true)
+            .menu()
+            .record()
             .scope("c1");
         let json = serde_json::to_string(&Output::from(view.clone())).unwrap();
         let back: Output = serde_json::from_str(&json).unwrap();
