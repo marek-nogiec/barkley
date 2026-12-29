@@ -11,7 +11,7 @@ A tiny Alfred-style launcher for macOS 26+ with a Liquid Glass UI, written in Ru
 
 Everything it can do comes from plugins: small programs that turn what you type into a list of rows.
 Plugins can be shell scripts or Rust binaries. The bundled ones (web search, bookmarks, units,
-audio devices, kill, empty trash, reboot, restart) are ordinary plugins, built the same way
+audio devices, kill, empty trash, reboot, restart, Barkley's own settings) are ordinary plugins, built the same way
 you'd build your own.
 
 ## Install
@@ -29,7 +29,7 @@ or right-click → **Open** the first time.
 Double-tap ⌘ needs Accessibility permission, and Barkley asks for it on first launch. ⌥Space works
 without any permission.
 
-To start Barkley when you log in, tick menu-bar icon → **Launch at Login**. It then shows up in
+To start Barkley when you log in, tick menu-bar icon → **Launch at Login** (or `config` → **Launch at Login**). It then shows up in
 System Settings → General → Login Items.
 
 ## Using it
@@ -72,12 +72,19 @@ Bundled plugins:
 | `empty trash`, `trash` | Empty Trash | Shows how many items are in the Trash; Enter empties it. Asks Finder, so macOS asks for Automation permission once. |
 | `reboot` | Reboot | Restarts the Mac. Apps quit normally first, so unsaved work can stop it. Goes through System Events, so macOS asks for Automation permission once. |
 | `restart bt`, `restart audio`, `restart wifi`, `restart network` | Restart | Turns Bluetooth or Wi-Fi off and on, restarts Core Audio, or cycles every connected network link (Wi-Fi and wired) and flushes DNS. Audio and network ask for your password. `restart` alone lists all four. |
+| `config`, `config hotkey` | Config | Barkley's settings, each with its value. Enter or → on one shows its choices; a pick applies at once. See [Config](#config). |
 
 ## Config
 
+Type `config ` for the settings: default plugin, hotkey (press the new shortcut), double-tap ⌘,
+launch at login, how chats look, and each plugin's on/off, keyword and `restore`. Typing filters the
+choices, and where any value works (a weight, an opacity, a colour, a keyword, a folder) you can type
+it. ← or ⌫ on an empty input goes back. Changes apply at once and are saved in the file below, with
+your comments kept. A plugin's `env` can only be changed in the file.
+
 `~/Library/Application Support/Barkley/config.toml` is created on first run. Open it from the
-menu-bar icon → **Open Config File**. **Reload Config & Plugins** applies plugin and chat changes.
-Hotkey changes need a restart.
+menu-bar icon → **Open Config File**; after editing it, **Reload Config & Plugins** applies the changes.
+Set `BARKLEY_CONFIG` to use another file.
 
 ```toml
 default_plugin = ""        # keyword the panel opens in, e.g. "h"; ⌫ or ← on an empty input leaves it
@@ -381,6 +388,12 @@ text: ↑ or ⌫ in the empty input sends `"event": "recall"`, and the plugin ha
 a mode) and `keys` (keys the plugin handles, e.g. `["shift+tab"]`: pressing one sends
 `"event": "key"` with `"key": "shift+tab"`) and `suggestion` (a proposed next message, shown in the empty
 input; Tab or → puts it in the input).
+
+For menus inside a scope: `menu: true` selects the first row and lets Enter or → run the selected one
+even with text typed (which then filters, instead of being submitted). `record: true` sends the next
+shortcut pressed as `"event": "key"` with e.g. `"key": "alt+space"`; Barkley's own hotkeys are off
+meanwhile. `done: true` closes the scope, back to where it was opened from. `reload: true` says the
+plugin changed `config.toml`, so Barkley applies it. The [Config](plugins/config) plugin uses all four.
 
 #### Modes
 

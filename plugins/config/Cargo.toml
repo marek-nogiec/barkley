@@ -1,0 +1,16 @@
+[package]
+name = "barkley-config"
+description = "Barkley plugin: Barkley's own settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+barkley-core.workspace = true
+barkley-plugin.workspace = true
+# Edits config.toml without losing its comments and order.
+toml_edit = "0.25"
+# Installed font families, from CoreText.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }

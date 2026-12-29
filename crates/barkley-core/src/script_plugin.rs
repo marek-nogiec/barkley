@@ -279,6 +279,10 @@ fn convert_view(items: Vec<proto::Item>, view: Option<proto::View>, dir: &Path, 
         footer: v.footer,
         keys: v.keys,
         suggestion: v.suggestion,
+        menu: v.menu,
+        record: v.record,
+        done: v.done,
+        reload: v.reload,
     }
 }
 
@@ -410,11 +414,9 @@ impl Plugin for ScriptPlugin {
     }
 }
 
-/// Load `<dir>/*/manifest.toml` from each dir in order; a later folder with
-/// the same name replaces an earlier one (user plugins override bundled ones).
-/// Broken plugins are reported, not fatal.
-pub fn load_all(dirs: &[PathBuf], overrides: &BTreeMap<String, PluginOverride>) -> (Vec<ScriptPlugin>, Vec<String>) {
-    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+/// Every plugin folder in `dirs`, by name; a later one replaces an earlier one.
+pub fn find_all(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+    let mut found = BTreeMap::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for path in entries.flatten().map(|e| e.path()).filter(|p| p.join("manifest.toml").is_file()) {
@@ -423,7 +425,14 @@ pub fn load_all(dirs: &[PathBuf], overrides: &BTreeMap<String, PluginOverride>) 
             }
         }
     }
+    found
+}
 
+/// Load `<dir>/*/manifest.toml` from each dir in order; a later folder with
+/// the same name replaces an earlier one (user plugins override bundled ones).
+/// Broken plugins are reported, not fatal.
+pub fn load_all(dirs: &[PathBuf], overrides: &BTreeMap<String, PluginOverride>) -> (Vec<ScriptPlugin>, Vec<String>) {
+    let found = find_all(dirs);
     let mut plugins: Vec<ScriptPlugin> = Vec::new();
     let mut errors = Vec::new();
     for (name, dir) in found {

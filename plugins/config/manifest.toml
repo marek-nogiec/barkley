@@ -1,0 +1,10 @@
+name = "Config"
+# `config` lists Barkley's settings; Enter or → on one shows its choices.
+keyword = "config"
+run = "./barkley-config"
+icon = "gearshape"
+description = "Barkley's settings"
+# Listing the installed fonts takes a moment the first time.
+persistent = true
+timeout_ms = 3000
+max_results = 100

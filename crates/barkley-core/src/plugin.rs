@@ -229,6 +229,14 @@ pub struct View {
     pub keys: Vec<String>,
     /// A proposed next message (Tab or → takes it).
     pub suggestion: Option<String>,
+    /// Enter runs the selected row, also in a scope.
+    pub menu: bool,
+    /// The next shortcut pressed goes to the plugin.
+    pub record: bool,
+    /// Step back out of the scope instead of showing this.
+    pub done: bool,
+    /// config.toml changed.
+    pub reload: bool,
 }
 
 /// One element; see `barkley_plugin::Node`.

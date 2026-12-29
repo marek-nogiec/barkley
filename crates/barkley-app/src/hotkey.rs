@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::str::FromStr;
 
 use block2::RcBlock;
@@ -78,8 +78,12 @@ unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: *const c_void;
 }
 
-/// Ask for Accessibility trust, showing the system prompt if not yet granted.
-fn request_accessibility() -> bool {
+/// Whether we have Accessibility trust; with `prompt`, macOS asks for it if not.
+fn accessibility(prompt: bool) -> bool {
+    if !prompt {
+        // SAFETY: takes nothing, only reads the trust state.
+        return unsafe { AXIsProcessTrusted() };
+    }
     // SAFETY: kAXTrustedCheckOptionPrompt is a CFStringRef constant, toll-free
     // bridged to NSString; the dictionary outlives the call.
     unsafe {
@@ -90,45 +94,151 @@ fn request_accessibility() -> bool {
     }
 }
 
-/// Keeps event monitors / timers / the hotkey manager alive.
+/// The active hotkeys; dropping it turns them off.
 #[derive(Default)]
 pub struct Hotkeys {
-    _monitors: Vec<Retained<AnyObject>>,
+    monitors: Vec<Retained<AnyObject>>,
     _manager: Option<GlobalHotKeyManager>,
 }
 
+impl Drop for Hotkeys {
+    fn drop(&mut self) {
+        remove_monitors(&self.monitors);
+    }
+}
+
+fn remove_monitors(monitors: &[Retained<AnyObject>]) {
+    for m in monitors {
+        // SAFETY: `m` came from add…MonitorForEvents and is removed once, on drop.
+        unsafe { NSEvent::removeMonitor(m) };
+    }
+}
+
 impl Hotkeys {
-    pub fn install(double_cmd: bool, chord: &str, on_trigger: impl Fn() + Clone + 'static) -> Rc<RefCell<Self>> {
+    /// The hotkeys, and why the chord didn't work, if it didn't. `prompt`: ask
+    /// for Accessibility when double-⌘ needs it.
+    pub fn install(
+        double_cmd: bool,
+        chord: &str,
+        prompt: bool,
+        on_trigger: impl Fn() + Clone + 'static,
+    ) -> (Rc<RefCell<Self>>, Option<String>) {
         let this = Rc::new(RefCell::new(Self::default()));
+        let mut problem = None;
 
         if !chord.trim().is_empty() {
             match install_chord(chord) {
                 Ok(m) => this.borrow_mut()._manager = Some(m),
-                Err(e) => eprintln!("barkley: chord hotkey {chord:?} unavailable: {e}"),
+                Err(e) => {
+                    eprintln!("barkley: chord hotkey {chord:?} unavailable: {e}");
+                    problem = Some(e);
+                }
             }
         }
 
         if double_cmd {
-            if request_accessibility() {
-                this.borrow_mut()._monitors = install_double_cmd(on_trigger);
+            if accessibility(prompt) {
+                this.borrow_mut().monitors = install_double_cmd(on_trigger);
             } else {
                 // Monitors only receive events once trusted; poll until the
                 // user flips the switch in System Settings.
                 eprintln!("barkley: waiting for Accessibility permission for double-⌘");
-                let this2 = Rc::clone(&this);
+                let hotkeys: Weak<RefCell<Self>> = Rc::downgrade(&this);
                 let block = RcBlock::new(move |timer: NonNull<NSTimer>| {
-                    if unsafe { AXIsProcessTrusted() } {
+                    let Some(hotkeys) = hotkeys.upgrade() else {
+                        return unsafe { timer.as_ref() }.invalidate(); // replaced since
+                    };
+                    if accessibility(false) {
                         unsafe { timer.as_ref() }.invalidate();
-                        this2.borrow_mut()._monitors = install_double_cmd(on_trigger.clone());
+                        hotkeys.borrow_mut().monitors = install_double_cmd(on_trigger.clone());
                         eprintln!("barkley: Accessibility granted, double-⌘ active");
                     }
                 });
                 unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(2.0, true, &block) };
             }
         }
-        this
+        (this, problem)
     }
 }
+
+/// Why `chord` can't be the hotkey (another app has it, …). Call it with
+/// Barkley's own hotkeys off.
+pub fn check(chord: &str) -> Result<(), String> {
+    let hotkey = HotKey::from_str(chord).map_err(|e| e.to_string())?;
+    let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
+    manager.register(hotkey).map_err(|e| e.to_string()) // dropping it unregisters
+}
+
+/// Catches the shortcuts pressed in our own panel until dropped, before the
+/// input or the menus see them.
+pub struct Recorder {
+    monitor: Option<Retained<AnyObject>>,
+}
+
+impl Recorder {
+    pub fn start(on_chord: impl Fn(&str) + 'static) -> Self {
+        let block = RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit passes a valid event for the length of the call.
+            let event = unsafe { ev.as_ref() };
+            let Some(chord) = chord(event.keyCode(), event.modifierFlags()) else { return ev.as_ptr() };
+            if !event.isARepeat() {
+                on_chord(&chord);
+            }
+            std::ptr::null_mut()
+        });
+        // SAFETY: the block returns the event it got, or null to swallow it.
+        let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
+        Self { monitor }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        remove_monitors(self.monitor.as_slice());
+    }
+}
+
+/// A key press as config.toml writes it (`"alt+space"`). `None` when it can't be
+/// a global hotkey: plain typing (no ⌘, ⌥ or ⌃), Esc, or a key we don't know.
+fn chord(key_code: u16, flags: NSEventModifierFlags) -> Option<String> {
+    let key = key_token(key_code)?;
+    let mut chord = String::new();
+    for (flag, name) in [
+        (NSEventModifierFlags::Control, "ctrl+"),
+        (NSEventModifierFlags::Option, "alt+"),
+        (NSEventModifierFlags::Shift, "shift+"),
+        (NSEventModifierFlags::Command, "cmd+"),
+    ] {
+        if flags.contains(flag) {
+            chord.push_str(name);
+        }
+    }
+    let modified =
+        flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Command);
+    let f_key = key.len() > 1 && key.starts_with('f');
+    (modified || f_key).then(|| chord + key)
+}
+
+/// macOS virtual key code → the key's name in a chord.
+fn key_token(code: u16) -> Option<&'static str> {
+    Some(KEYS.iter().find(|(c, _)| *c == code)?.1)
+}
+
+#[rustfmt::skip]
+const KEYS: &[(u16, &str)] = &[
+    (0x00, "a"), (0x01, "s"), (0x02, "d"), (0x03, "f"), (0x04, "h"), (0x05, "g"), (0x06, "z"), (0x07, "x"),
+    (0x08, "c"), (0x09, "v"), (0x0b, "b"), (0x0c, "q"), (0x0d, "w"), (0x0e, "e"), (0x0f, "r"), (0x10, "y"),
+    (0x11, "t"), (0x12, "1"), (0x13, "2"), (0x14, "3"), (0x15, "4"), (0x16, "6"), (0x17, "5"), (0x18, "equal"),
+    (0x19, "9"), (0x1a, "7"), (0x1b, "minus"), (0x1c, "8"), (0x1d, "0"), (0x1e, "bracketright"), (0x1f, "o"),
+    (0x20, "u"), (0x21, "bracketleft"), (0x22, "i"), (0x23, "p"), (0x24, "enter"), (0x25, "l"), (0x26, "j"),
+    (0x27, "quote"), (0x28, "k"), (0x29, "semicolon"), (0x2a, "backslash"), (0x2b, "comma"), (0x2c, "slash"),
+    (0x2d, "n"), (0x2e, "m"), (0x2f, "period"), (0x30, "tab"), (0x31, "space"), (0x32, "backquote"),
+    (0x33, "backspace"), (0x73, "home"), (0x74, "pageup"), (0x75, "delete"), (0x77, "end"), (0x79, "pagedown"),
+    (0x7b, "left"), (0x7c, "right"), (0x7d, "down"), (0x7e, "up"),
+    (0x7a, "f1"), (0x78, "f2"), (0x63, "f3"), (0x76, "f4"), (0x60, "f5"), (0x61, "f6"), (0x62, "f7"),
+    (0x64, "f8"), (0x65, "f9"), (0x6d, "f10"), (0x67, "f11"), (0x6f, "f12"), (0x69, "f13"), (0x6b, "f14"),
+    (0x71, "f15"), (0x6a, "f16"), (0x40, "f17"), (0x4f, "f18"), (0x50, "f19"),
+];
 
 fn install_chord(chord: &str) -> Result<GlobalHotKeyManager, String> {
     let hotkey = HotKey::from_str(chord).map_err(|e| e.to_string())?;
@@ -193,6 +303,24 @@ mod tests {
         let fired = d.flags_changed(t, true, false);
         assert!(!d.flags_changed(t + 0.05, false, false));
         fired
+    }
+
+    #[test]
+    fn records_only_chords_that_can_be_hotkeys() {
+        use NSEventModifierFlags as M;
+        assert_eq!(chord(0x31, M::Option).as_deref(), Some("alt+space"));
+        assert_eq!(chord(0x28, M::Command | M::Shift | M::Control).as_deref(), Some("ctrl+shift+cmd+k"));
+        assert_eq!(chord(0x60, M::empty()).as_deref(), Some("f5"));
+        assert_eq!(chord(0x03, M::empty()), None, "typing f");
+        assert_eq!(chord(0x28, M::Shift), None, "typing K");
+        assert_eq!(chord(0x35, M::Command), None, "Esc always means Esc");
+    }
+
+    #[test]
+    fn every_recordable_key_parses_back() {
+        for (_, key) in KEYS {
+            assert!(HotKey::from_str(&format!("cmd+{key}")).is_ok(), "{key}");
+        }
     }
 
     #[test]

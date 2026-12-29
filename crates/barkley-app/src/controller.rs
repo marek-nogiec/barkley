@@ -22,14 +22,19 @@ use objc2_foundation::{
 };
 
 use crate::bridge::Source;
-use crate::hotkey::Hotkeys;
+use crate::hotkey::{self, Hotkeys, Recorder};
 use crate::panel::{self, Accessory, PanelUi, RowView};
 use crate::{actions, bridge, login_item, status_item};
 
 pub struct Ivars {
     ui: OnceCell<PanelUi>,
     status: OnceCell<Retained<NSStatusItem>>,
-    hotkeys: OnceCell<Rc<RefCell<Hotkeys>>>,
+    /// `None` until launched, and while `recorder` is on.
+    hotkeys: RefCell<Option<Rc<RefCell<Hotkeys>>>>,
+    /// Waiting for a shortcut to give to the plugin (its view has `record`).
+    recorder: RefCell<Option<Recorder>>,
+    /// The row that opened the scope just left, to select it again in a menu.
+    came_from: RefCell<Option<String>>,
     settings: RefCell<Settings>,
     dispatcher: RefCell<Arc<Dispatcher>>,
     /// Config / plugin load problems, shown as rows while the query is empty.
@@ -112,8 +117,7 @@ define_class!(
             let mtm = self.mtm();
             let _ = self.ivars().ui.set(PanelUi::build(mtm, self));
             let _ = self.ivars().status.set(status_item::install(mtm, self));
-            let hk = self.ivars().settings.borrow().hotkey.clone();
-            let _ = self.ivars().hotkeys.set(Hotkeys::install(hk.double_cmd, &hk.chord, toggle_panel));
+            self.install_hotkeys(true);
             if !self.ivars().problems.borrow().is_empty() {
                 self.show();
             }
@@ -260,7 +264,9 @@ impl Controller {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             ui: OnceCell::new(),
             status: OnceCell::new(),
-            hotkeys: OnceCell::new(),
+            hotkeys: RefCell::new(None),
+            recorder: RefCell::new(None),
+            came_from: RefCell::new(None),
             settings: RefCell::new(Settings::default()),
             dispatcher: RefCell::new(Arc::new(Dispatcher::default())),
             problems: RefCell::new(Vec::new()),
@@ -293,19 +299,67 @@ impl Controller {
         true
     }
 
-    /// (Re)read config.toml and rebuild plugins. Hotkey changes need a restart.
-    fn reload(&self) {
+    /// Read config.toml and apply it. The plugins are rebuilt only if their
+    /// settings changed (or `rebuild`), which ends whatever they're doing.
+    fn read_config(&self, rebuild: bool) {
         let (settings, config_err) = Settings::load_or_create(&barkley_core::settings::config_path());
-        let (dispatcher, plugin_errs) = barkley_core::build_dispatcher(&settings, &bundled_plugin_dirs());
-        let problems = config_err
-            .into_iter()
-            .map(|e| Item::error("Config error (using defaults)", e))
-            .chain(plugin_errs.into_iter().map(|e| Item::error("Plugin failed to load", e)))
-            .collect();
+        let old = self.ivars().settings.replace(settings.clone());
         crate::render::set_chat_style(settings.chat.clone());
-        *self.ivars().settings.borrow_mut() = settings;
-        *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
-        *self.ivars().problems.borrow_mut() = problems;
+        let rebuild =
+            rebuild || config_err.is_some() || old.plugins != settings.plugins || old.plugin != settings.plugin;
+        if rebuild {
+            let (dispatcher, plugin_errs) = barkley_core::build_dispatcher(&settings, &bundled_plugin_dirs());
+            let problems = config_err
+                .into_iter()
+                .map(|e| Item::error("Config error (using defaults)", e))
+                .chain(plugin_errs.into_iter().map(|e| Item::error("Plugin failed to load", e)))
+                .collect();
+            *self.ivars().dispatcher.borrow_mut() = Arc::new(dispatcher);
+            *self.ivars().problems.borrow_mut() = problems;
+        }
+        // Not before launch has installed them. After a rebuild too, to list a
+        // chord that doesn't work among the new problems.
+        if (rebuild || old.hotkey != settings.hotkey) && self.ivars().ui.get().is_some() {
+            self.install_hotkeys(settings.hotkey.double_cmd && !old.hotkey.double_cmd);
+        }
+    }
+
+    /// (Re)start the global hotkeys from the settings; off while recording one.
+    fn install_hotkeys(&self, prompt: bool) {
+        self.ivars().hotkeys.take(); // first, so the same chord is free again
+        if self.ivars().recorder.borrow().is_some() {
+            return;
+        }
+        let hk = self.ivars().settings.borrow().hotkey.clone();
+        let (hotkeys, problem) = Hotkeys::install(hk.double_cmd, &hk.chord, prompt, toggle_panel);
+        *self.ivars().hotkeys.borrow_mut() = Some(hotkeys);
+        const TITLE: &str = "Hotkey doesn't work";
+        let mut problems = self.ivars().problems.borrow_mut();
+        problems.retain(|p| p.title != TITLE);
+        problems.extend(problem.map(|e| Item::error(TITLE, format!("{}: {e}", hk.chord))));
+    }
+
+    /// Start or stop catching the next shortcut for the plugin.
+    fn set_recording(&self, on: bool) {
+        if self.ivars().recorder.borrow().is_some() == on {
+            return;
+        }
+        *self.ivars().recorder.borrow_mut() = on.then(|| Recorder::start(chord_pressed));
+        self.install_hotkeys(false);
+    }
+
+    fn chord_pressed(&self, chord: &str) {
+        match hotkey::check(chord) {
+            Ok(()) => self.send_key(chord),
+            Err(_) => self
+                .ui()
+                .set_footer(Some(&format!("{} is taken, press another", barkley_core::settings::chord_label(chord)))),
+        }
+    }
+
+    /// (Re)read config.toml and rebuild plugins, back at the start.
+    fn reload(&self) {
+        self.read_config(true);
         self.reset_chat();
         self.ivars().pin.borrow_mut().take();
         if let Some(ui) = self.ivars().ui.get() {
@@ -316,7 +370,7 @@ impl Controller {
 
     /// Keyboard commands from the query field's editor.
     fn handle_command(&self, cmd: Sel, tv: &NSTextView) -> bool {
-        let scoped = self.in_scope();
+        let scoped = self.in_chat();
         let rows = !self.ivars().items.borrow().is_empty();
         let multiline = self.ui().field.stringValue().to_string().contains('\n');
         if (cmd == sel!(moveUp:) || cmd == sel!(moveDown:)) && multiline && self.ui().selected_block().is_none() {
@@ -558,7 +612,8 @@ impl Controller {
         // The list's selection doesn't carry into the chat (Enter would rerun it).
         unsafe { self.ui().table.deselectAll(None) };
         self.ivars().selected.set(None);
-        self.ui().set_chat_input(true);
+        // One menu page opens another; a chat's input would only flash by.
+        self.ui().set_chat_input(!self.ivars().view.borrow().menu);
         let (event, text) = match submit {
             Some(text) => (Event::Submit, text),
             None => (Event::Query, String::new()),
@@ -693,6 +748,10 @@ impl Controller {
             self.focus_field_at_end();
         }
         self.ivars().answered.set(token);
+        if view.done {
+            self.step_back();
+            return;
+        }
         if let (Some(new), Some(scope)) = (&view.scope, self.ivars().scopes.borrow_mut().last_mut()) {
             scope.id = new.clone();
         }
@@ -715,9 +774,15 @@ impl Controller {
         !self.ivars().scopes.borrow().is_empty()
     }
 
+    /// In a scope where Enter sends what you typed, not one that's a menu.
+    fn in_chat(&self) -> bool {
+        self.in_scope() && !self.ivars().view.borrow().menu
+    }
+
     /// Undo the last step in: close what's open (back to what it was opened
     /// from), leave the mode, then the plugin. False: nothing to leave.
     fn step_back(&self) -> bool {
+        *self.ivars().came_from.borrow_mut() = self.ivars().scopes.borrow().last().map(|s| s.label.clone());
         if self.ivars().scopes.borrow().len() > 1 {
             self.ivars().scopes.borrow_mut().pop();
             self.reset_input();
@@ -805,7 +870,7 @@ impl Controller {
     /// Files dropped on the panel: attached to the next message, in a chat
     /// only (elsewhere there's nothing to send them with).
     fn drop_files(&self, paths: Vec<String>) -> bool {
-        if !self.in_scope() || paths.is_empty() {
+        if !self.in_chat() || paths.is_empty() {
             return false;
         }
         {
@@ -1027,6 +1092,7 @@ impl Controller {
             ui.field.setEditable(true); // its reply may never come back here
         }
         self.ivars().command_held.set(false);
+        self.set_recording(false);
         // Drop what's on its way, unless you'll come back to it. (Refreshing
         // stops by itself: `view_ready` asks for no more while hidden.)
         if !self.restores() {
@@ -1076,6 +1142,12 @@ impl Controller {
 
     fn set_view(&self, view: View) {
         let ui = self.ui();
+        self.set_recording(view.record && self.ivars().shown.get());
+        if self.in_scope() {
+            ui.set_chat_input(!view.menu);
+        }
+        let came_from = self.ivars().came_from.take().filter(|_| view.menu);
+        let came_from = came_from.and_then(|label| view.items().iter().position(|it| it.title == label));
         if let Some(text) = &view.input {
             self.set_field(text);
         }
@@ -1095,10 +1167,10 @@ impl Controller {
         ui.set_placeholder(placeholder);
         ui.set_footer(view.footer.as_deref());
         ui.show_view(self.mtm(), &view, self.ivars().shown.get());
-        // In a scope, rows wait for the arrows, so Enter still submits.
-        if let Some(row) = keep {
+        // In a chat, rows wait for the arrows, so Enter still submits.
+        if let Some(row) = came_from.or(keep) {
             self.select_row(row);
-        } else if n > 0 && !self.in_scope() {
+        } else if n > 0 && (view.menu || !self.in_scope()) {
             // The first real row, not a group's header row above it.
             let first = self.ivars().items.borrow().iter().position(|it| !it.header).unwrap_or(0);
             self.select_row(first);
@@ -1130,7 +1202,7 @@ impl Controller {
     /// In a chat showing choices (rows), a digit typed into the empty input
     /// picks that row, like clicking it. True: it did.
     fn pick_by_number(&self) -> bool {
-        if !self.in_scope() {
+        if !self.in_chat() {
             return false;
         }
         let text = self.ui().field.stringValue().to_string();
@@ -1162,7 +1234,7 @@ impl Controller {
         if self.ivars().answering.get().is_some() {
             return; // one answer at a time
         }
-        if self.in_scope() && matches!(item.action, Action::Enter { submit: Some(_), .. }) {
+        if self.in_chat() && matches!(item.action, Action::Enter { submit: Some(_), .. }) {
             self.mark_chosen(row);
         }
         if let Action::Enter { plugin, scope, submit } = item.action {
@@ -1233,6 +1305,8 @@ impl Controller {
             }
             eprintln!("smoke: key {key} → field={:?}", self.ui().field.stringValue().to_string());
         }
+        // `BARKLEY_SMOKE_WAIT=<seconds>` for a plugin that's slow to start.
+        let wait = std::env::var("BARKLEY_SMOKE_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.5);
         let block = block2::RcBlock::new(|_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
                 let ui = c.ui();
@@ -1275,7 +1349,7 @@ impl Controller {
                 };
             });
         });
-        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, false, &block) };
+        unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(wait, false, &block) };
     }
 }
 
@@ -1338,20 +1412,48 @@ impl Controller {
     }
 
     /// Debug-only (`BARKLEY_SMOKE_STEPS=open,back,back` after `BARKLEY_SMOKE_ENTER`):
-    /// open the first row or step back, logging the pills (and a snapshot) each time.
+    /// open the first row, step back, `row:<title>`, `type:<text>`, `enter`,
+    /// `right` or `press:<key code>`, logging the pills (and a snapshot) each time.
     fn smoke_steps(&self, mut steps: Vec<String>) {
         if steps.is_empty() {
             std::process::exit(0);
         }
         let step = steps.remove(0);
-        if step == "open" {
-            self.run_row(0)
-        } else {
-            self.step_back();
+        match step.split_once(':') {
+            None if step == "open" => self.run_row(0),
+            None if step == "enter" || step == "right" => {
+                let cmd = if step == "enter" { sel!(insertNewline:) } else { sel!(moveRight:) };
+                let editor = self.ui().field.currentEditor().and_then(|e| e.downcast::<NSTextView>().ok());
+                self.handle_command(cmd, &editor.expect("the input has focus"));
+            }
+            Some(("row", title)) => {
+                let row = self.ivars().items.borrow().iter().position(|it| it.title == title);
+                self.run_row(row.unwrap_or_else(|| panic!("no row {title:?}")));
+            }
+            Some(("type", text)) => {
+                self.set_field(text);
+                self.focus_field_at_end();
+                self.query_changed();
+            }
+            // A key code pressed with ⌥⇧, sent only to this app.
+            Some(("press", code)) => self.smoke_press(code.parse().expect("a key code")),
+            _ => {
+                self.step_back();
+            }
         }
         let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
             with(|c| {
-                eprintln!("smoke: {step} → pills={:?} rows={}", c.crumbs(), c.ui().table.numberOfRows());
+                eprintln!(
+                    "smoke: {step} → pills={:?} rows={} selected={:?} recording={} hotkeys={}",
+                    c.crumbs(),
+                    c.ui().table.numberOfRows(),
+                    c.ivars().selected.get().and_then(|r| Some(c.ivars().items.borrow().get(r)?.title.clone())),
+                    c.ivars().recorder.borrow().is_some(),
+                    c.ivars().hotkeys.borrow().is_some(),
+                );
+                for it in c.ivars().items.borrow().iter() {
+                    eprintln!("smoke:   {} | {} | {:?}", it.title, it.subtitle, it.tag);
+                }
                 if let Ok(path) = std::env::var("BARKLEY_SMOKE_PNG") {
                     c.ui().snapshot(&path.replace(".png", &format!("-{}.png", steps.len())));
                 }
@@ -1359,6 +1461,25 @@ impl Controller {
             });
         });
         unsafe { objc2_foundation::NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, false, &block) };
+    }
+
+    fn smoke_press(&self, code: u16) {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        let chars = NSString::from_str("x");
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            objc2_foundation::NSPoint::ZERO,
+            NSEventModifierFlags::Option | NSEventModifierFlags::Shift,
+            0.0,
+            self.ui().panel.windowNumber(),
+            None,
+            &chars,
+            &chars,
+            false,
+            code,
+        );
+        let app = objc2_app_kit::NSApplication::sharedApplication(self.mtm());
+        app.postEvent_atStart(&event.expect("a key event"), false);
     }
 
     /// Debug-only (`BARKLEY_SMOKE_BLOCKS=1` after `BARKLEY_SMOKE_ENTER`): list the
@@ -1524,6 +1645,15 @@ pub fn toggle_panel() {
     with(Controller::toggle);
 }
 
+/// config.toml changed: apply it, staying where you are.
+pub fn apply_config() {
+    with(|c| c.read_config(false));
+}
+
+fn chord_pressed(chord: &str) {
+    with(|c| c.chord_pressed(chord));
+}
+
 pub fn hide_panel() {
     with(Controller::hide);
 }
@@ -1578,7 +1708,7 @@ fn shift_held() -> bool {
 /// ⌃C: empty the input, like a shell. False when it's already empty.
 /// Whether the panel takes a drop of files now (only inside a chat).
 pub fn accepts_files() -> bool {
-    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.in_scope()))
+    CONTROLLER.with(|cell| cell.get().is_some_and(|c| c.in_chat()))
 }
 
 /// ⌘V in a chat with copied files or an image: attach them. False: paste as usual.

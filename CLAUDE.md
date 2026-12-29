@@ -97,10 +97,22 @@ forces the expanded input (`panel::fit_field`). Smoke the way in and out with
 scopes, text and view while hidden and only refreshes (`catch_up`); any other state is dropped by
 `start_over`. While hidden, a restoring plugin's in-flight answer still lands (a submit can move the
 scope), so `hide` must not bump the token for it. Smoke: `BARKLEY_SMOKE_REOPEN=1`,
-alone or with `BARKLEY_SMOKE_ENTER`.
+alone or with `BARKLEY_SMOKE_ENTER`. `BARKLEY_SMOKE_WAIT=2` gives a slow list (Claude's) time to load.
 
-**Hotkeys** (`hotkey.rs`): double-⌘ is a pure state machine (`DoubleTap`, unit-tested) fed by NSEvent
-global and local monitors. It needs Accessibility, which is polled until granted. The ⌥Space chord
+**Settings** (`plugins/config`): edits config.toml with `toml_edit` (comments survive; writes through the
+user's symlink) and answers `View::saved()` = `done` + `reload`. `reload` runs `Controller::read_config`,
+which stays where you are and rebuilds plugins only if their settings changed. A new config.toml option
+needs a row and a page there. The login item goes through `Barkley --login-item status|on|off`, because
+only the app's own executable can ask. Always smoke it with `BARKLEY_CONFIG=<copy>`, never the real
+file; `BARKLEY_SMOKE_STEPS` also takes `row:<title>`, `type:<text>`, `enter`, `right` and
+`press:<key code>` (with ⌥⇧, posted to this app only).
+
+**Menus** (`view.menu`): a scope where rows are the answer, not text. Use `in_chat()` for anything that
+depends on Enter submitting; `in_scope()` only for whose input it is.
+
+**Hotkeys** (`hotkey.rs`): dropping `Hotkeys` turns them off; they're off while a view has `record`
+(`Recorder` catches the chord with a local monitor). Double-⌘ is a pure state machine (`DoubleTap`, unit-tested)
+fed by NSEvent global and local monitors. It needs Accessibility, which is polled until granted. The ⌥Space chord
 uses the `global-hotkey` crate and needs no permission.
 
 ## objc2 / AppKit gotchas

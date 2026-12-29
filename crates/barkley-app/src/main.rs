@@ -17,6 +17,14 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--login-item") {
+        if let Err(e) = login_item::cli(&args.next().unwrap_or_default()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let Some(_instance) = single_instance() else {
         eprintln!("Barkley is already running; opening its panel");
         controller::show_running_instance();
